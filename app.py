@@ -375,6 +375,13 @@ def delete_all_audio():
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
+@app.route("/health", methods=["GET", "HEAD"])
+@app.route("/ping", methods=["GET", "HEAD"])
+def health():
+    """Lightweight keep-alive probe for external cron jobs and monitors."""
+    if request.method == "HEAD":
+        return "", 200
+    return jsonify({"status": "ok", "service": "up"}), 200
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=5000, debug=True)
