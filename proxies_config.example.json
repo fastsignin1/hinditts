@@ -1,0 +1,21 @@
+{
+  "enabled": true,
+  "mode": "round_robin",
+  "http_client": "requests",
+  "use_free_proxy": false,
+  "fallback_direct": true,
+  "webshare_accounts": [
+    {
+      "name": "Webshare Account 1",
+      "proxies": [
+        "http://user1-rotate:pass1@p.webshare.io:80"
+      ]
+    },
+    {
+      "name": "Webshare Account 2",
+      "proxies": [
+        "http://user2-rotate:pass2@p.webshare.io:80"
+      ]
+    }
+  ]
+}

@@ -1,23 +1,98 @@
+"""
+Hindi Audio Generator - persistent, resumable, global shared job queue.
+
+Design notes:
+  * Single shared Jobs list across all visitors (refreshed/new tabs start with a fresh form,
+    while every user can view, watch, pause, resume, retry, play, download, or delete jobs).
+  * Stored files list is derived directly from finished jobs, so Jobs and Stored never disagree.
+  * MP3s live on disk as data/audio/<job_id>.mp3 (always unique, ASCII-safe, zero race condition);
+    download filenames use ASCII-safe sanitized names with sequential _1, _2, _3... suffixes.
+  * Job state + partial audio progress are saved to disk (data/jobs_state.json) so Retry resumes
+    from the last finished audio chunk after errors or restarts.
+  * Run with a SINGLE gunicorn worker (-w 1): job state lives in this process.
+"""
+from __future__ import annotations
+
+import codecs
+from concurrent.futures import ThreadPoolExecutor
+import hmac
+import json
+import logging
 import os
+import random
 import re
+import sys
+import threading
 import time
-import uuid
+import traceback
+import unicodedata
 import urllib.parse
+import uuid
+
 import requests
-from flask import Flask, render_template, request, jsonify, send_from_directory
+from flask import Flask, jsonify, render_template, request, send_from_directory
+
+from proxy_manager import (
+    HAS_CURL_CFFI,
+    HAS_FREE_PROXY,
+    cffi_requests,
+    mask,
+    proxy_manager,
+)
+
+try:
+    from charset_normalizer import from_bytes as _cn_from_bytes
+except Exception:
+    _cn_from_bytes = None
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("hindi-audio")
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
 
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024  # 10 MB per request
+# Raise Werkzeug 3.1's 500 kB form field limit so 150k non-ASCII chars paste cleanly
+app.config["MAX_FORM_MEMORY_SIZE"] = 4 * 1024 * 1024
 
-BASE_DIR  = os.path.abspath(os.path.dirname(__file__))
-AUDIO_DIR = os.path.join(BASE_DIR, "static", "audio")
-os.makedirs(AUDIO_DIR, exist_ok=True)
+BASE_DIR = os.path.abspath(os.path.dirname(__file__))
+DATA_DIR = os.environ.get("DATA_DIR") or os.path.join(BASE_DIR, "data")
+AUDIO_DIR = os.path.join(DATA_DIR, "audio")
+TEXT_DIR = os.path.join(DATA_DIR, "text")
+STATE_FILE = os.path.join(DATA_DIR, "jobs_state.json")
+for _d in (AUDIO_DIR, TEXT_DIR):
+    os.makedirs(_d, exist_ok=True)
 
 # ── Tuning knobs ─────────────────────────────────────────────────────────────
-MAX_TRANSLATE_CHARS = 2500   # chars per translation chunk (cuts translation requests by ~half)
-MAX_TTS_CHARS       = 180    # safe max for translate_tts (reduces round trips by ~25%)
-REQUEST_DELAY_TTS   = 0.12   # faster synthesis without triggering limits
-REQUEST_DELAY_TRANS = 0.25   # faster translation
-MAX_RETRIES         = 3
+MAX_INPUT_CHARS = 150_000
+MAX_FILES_PER_UPLOAD = 25
+MAX_TRANSLATE_CHARS = 2000
+MAX_TTS_CHARS = 180
+REQUEST_DELAY_TTS = 0.20
+REQUEST_DELAY_TRANS = 0.30
+GLOBAL_MIN_INTERVAL = _env_float("GLOBAL_MIN_INTERVAL", 0.10)  # global spacing across concurrent jobs
+MAX_RETRIES = 4
+PROXY_ATTEMPTS = 6
+BACKOFF_BASE = 1.5
+BACKOFF_MAX = 20
+JOB_TTL_SECONDS = _env_int("JOB_TTL_HOURS", 24) * 3600
+MAX_WORKERS = _env_int("MAX_WORKERS", 4)
+MAX_ACTIVE_JOBS = _env_int("MAX_ACTIVE_JOBS", 16)
+
+VALID_MODES = ("auto", "en_to_hi", "translate_to_hi", "hi_direct")
 
 HEADERS = {
     "User-Agent": (
@@ -25,67 +100,407 @@ HEADERS = {
         "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
     ),
     "Referer": "https://translate.google.com/",
+    "Connection": "close",
 }
+CFFI_HEADERS = {"Referer": "https://translate.google.com/", "Connection": "close"}
+
+RUNNING_STATUSES = ("queued", "translating", "synthesizing")
+ACTIVE_STATUSES = RUNNING_STATUSES + ("paused",)
+
+# ── Job store ────────────────────────────────────────────────────────────────
+JOBS: dict[str, dict] = {}
+JOB_CONTROLS: dict[str, dict] = {}
+JOBS_LOCK = threading.RLock()
+JOB_EXECUTOR = ThreadPoolExecutor(max_workers=MAX_WORKERS, thread_name_prefix="tts-job")
+_SAVE_LOCK = threading.Lock()
+_DIRTY = threading.Event()
 
 
-# ── Helpers ───────────────────────────────────────────────────────────────────
+class JobCancelledError(Exception):
+    """Raised inside worker threads when a job is stopped or deleted."""
 
-def cleanup_old_audio(max_age_hours: int = 2) -> None:
-    """Delete MP3s in AUDIO_DIR that are older than max_age_hours."""
-    cutoff = time.time() - max_age_hours * 3600
+
+class UpstreamError(RuntimeError):
+    pass
+
+
+class QueueFullError(RuntimeError):
+    pass
+
+
+# ── Files & persistence ──────────────────────────────────────────────────────
+
+def _audio_path(job: dict, tmp: bool = False) -> str:
+    return os.path.join(AUDIO_DIR, job["file"] + (".tmp" if tmp else ""))
+
+
+def _text_path(job_id: str, kind: str) -> str:
+    return os.path.join(TEXT_DIR, f"{job_id}.{kind}.txt")
+
+
+def _write_text(job_id: str, kind: str, text: str) -> None:
+    path = _text_path(job_id, kind)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def _read_text(job_id: str, kind: str) -> str | None:
     try:
-        for name in os.listdir(AUDIO_DIR):
-            if not (name.startswith("novel_") and name.endswith(".mp3")):
-                continue
-            fpath = os.path.join(AUDIO_DIR, name)
-            try:
-                if os.path.isfile(fpath) and os.path.getmtime(fpath) < cutoff:
-                    os.remove(fpath)
-            except OSError:
-                pass
-    except Exception:
+        with open(_text_path(job_id, kind), "r", encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def _remove_quiet(path: str) -> None:
+    try:
+        if os.path.isfile(path):
+            os.remove(path)
+    except OSError:
         pass
 
 
-def is_mostly_hindi(text: str) -> bool:
-    """Return True when the majority of letters are Devanagari."""
-    return len(re.findall(r"[\u0900-\u097f]", text)) > 5
+def _remove_job_files(job_id: str) -> None:
+    for name in (f"{job_id}.mp3", f"{job_id}.mp3.tmp"):
+        _remove_quiet(os.path.join(AUDIO_DIR, name))
+    for kind in ("in", "hi"):
+        _remove_quiet(_text_path(job_id, kind))
+        _remove_quiet(_text_path(job_id, kind) + ".tmp")
 
 
-def split_for_translate(text: str, max_chars: int = MAX_TRANSLATE_CHARS):
-    """Split long English text into safe-sized chunks at sentence boundaries."""
-    sentences = re.split(r"(?<=[.!?\n])\s+", text.strip())
-    chunks, current = [], ""
-    for s in sentences:
-        if not s:
+def _save_state() -> None:
+    with JOBS_LOCK:
+        snapshot = [dict(j) for j in JOBS.values()]
+        _DIRTY.clear()
+    try:
+        data = json.dumps({"version": 2, "jobs": snapshot}, ensure_ascii=False)
+        with _SAVE_LOCK:
+            tmp = STATE_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(data)
+            os.replace(tmp, STATE_FILE)
+    except Exception as e:
+        log.warning("Could not save job state: %s", e)
+        _DIRTY.set()
+
+
+def _load_state() -> None:
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return
+    except Exception as e:
+        log.warning("Could not read %s: %s", STATE_FILE, e)
+        return
+
+    now = time.time()
+    restored = interrupted = 0
+    with JOBS_LOCK:
+        for j in data.get("jobs", []):
+            if not isinstance(j, dict) or not re.fullmatch(r"[0-9a-f]{8,32}", str(j.get("job_id", ""))):
+                continue
+            if not j.get("file"):
+                continue
+            if j.get("status") in ACTIVE_STATUSES:
+                j.update(
+                    status="error",
+                    updated_at=now,
+                    message="Interrupted by a server restart. Press Retry to continue.",
+                )
+                interrupted += 1
+            JOBS[j["job_id"]] = j
+            restored += 1
+    if restored:
+        log.info("Restored %d job(s) from disk (%d interrupted).", restored, interrupted)
+    _save_state()
+
+
+# ── Background maintenance ───────────────────────────────────────────────────
+
+def _drop_job(job_id: str) -> None:
+    with JOBS_LOCK:
+        JOBS.pop(job_id, None)
+        ctrl = JOB_CONTROLS.pop(job_id, None)
+    if ctrl:
+        ctrl["cancel"].set()
+        ctrl["pause"].set()
+    _remove_job_files(job_id)
+    _save_state()
+
+
+def _expire_jobs() -> None:
+    cutoff = time.time() - JOB_TTL_SECONDS
+    with JOBS_LOCK:
+        stale = [
+            jid for jid, j in JOBS.items()
+            if j.get("status") in ("done", "error") and j.get("updated_at", 0) < cutoff
+        ]
+        missing = [
+            jid for jid, j in JOBS.items()
+            if j.get("status") == "done" and not os.path.isfile(_audio_path(j))
+        ]
+    for jid in set(stale) | set(missing):
+        _drop_job(jid)
+
+
+def _sweep_orphans() -> None:
+    """Delete files belonging to no known job (older than 2 min to avoid racing new jobs)."""
+    with JOBS_LOCK:
+        known = set(JOBS.keys())
+    cutoff = time.time() - 120
+    for folder in (AUDIO_DIR, TEXT_DIR):
+        try:
+            names = os.listdir(folder)
+        except OSError:
             continue
-        if len(current) + len(s) + 1 <= max_chars:
-            current = (current + " " + s).strip()
+        for name in names:
+            jid = name.split(".", 1)[0]
+            if jid in known:
+                continue
+            path = os.path.join(folder, name)
+            try:
+                if os.path.isfile(path) and os.path.getmtime(path) < cutoff:
+                    os.remove(path)
+            except OSError:
+                pass
+
+
+def _janitor_loop() -> None:
+    ticks = 0
+    while True:
+        time.sleep(5)
+        ticks += 1
+        try:
+            if _DIRTY.is_set():
+                _save_state()
+            if ticks % 12 == 0:
+                _expire_jobs()
+            if ticks % 60 == 0:
+                _sweep_orphans()
+        except Exception:
+            log.warning("janitor error:\n%s", traceback.format_exc())
+
+
+_STARTED = False
+_START_LOCK = threading.Lock()
+
+
+def _ensure_started() -> None:
+    """Lazy start on first request."""
+    global _STARTED
+    if _STARTED:
+        return
+    with _START_LOCK:
+        if _STARTED:
+            return
+        _load_state()
+        _sweep_orphans()
+        threading.Thread(target=_janitor_loop, daemon=True, name="janitor").start()
+        _STARTED = True
+
+
+# ── Job helpers ──────────────────────────────────────────────────────────────
+
+def _set_job(job_id: str, **updates) -> None:
+    updates["updated_at"] = time.time()
+    with JOBS_LOCK:
+        job = JOBS.get(job_id)
+        if not job:
+            return
+        # A worker finishing an in-flight chunk must not flip a paused job back to running.
+        if job.get("status") == "paused":
+            if updates.get("status") in RUNNING_STATUSES:
+                job["paused_from"] = updates.pop("status")
+            if "message" in updates:
+                updates["message"] = "Paused \u2014 " + str(updates["message"])
+        job.update(updates)
+    _DIRTY.set()
+
+
+def _sleep_ctl(seconds: float, job_id: str | None) -> None:
+    """Sleep in short slices so pause/cancel are honoured promptly."""
+    end = time.monotonic() + seconds
+    while True:
+        _check_job_control(job_id)
+        left = end - time.monotonic()
+        if left <= 0:
+            return
+        time.sleep(min(0.2, left))
+
+
+def _check_job_control(job_id: str | None) -> None:
+    """Block while paused; raise JobCancelledError if cancelled/deleted."""
+    if not job_id:
+        return
+    with JOBS_LOCK:
+        ctrl = JOB_CONTROLS.get(job_id)
+        exists = job_id in JOBS
+    if not ctrl or not exists or ctrl["cancel"].is_set():
+        raise JobCancelledError("Job cancelled.")
+    while not ctrl["pause"].is_set():
+        if ctrl["cancel"].is_set():
+            raise JobCancelledError("Job cancelled.")
+        time.sleep(0.2)
+    if ctrl["cancel"].is_set():
+        raise JobCancelledError("Job cancelled.")
+
+
+_PACE_LOCK = threading.Lock()
+_next_slot = 0.0
+
+
+def _pace() -> None:
+    """Global rate limit across concurrent jobs to avoid bursts that trigger Google HTTP 429."""
+    global _next_slot
+    with _PACE_LOCK:
+        now = time.monotonic()
+        wait = max(0.0, _next_slot - now)
+        _next_slot = max(now, _next_slot) + GLOBAL_MIN_INTERVAL
+    if wait:
+        time.sleep(wait)
+
+
+# ── Naming (ASCII-safe download names with sequential _1, _2, _3...) ──────────
+
+_WIN_RESERVED = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+
+
+def _build_download_name(custom_name: str, job_id: str) -> tuple[str, str]:
+    """
+    Build an ASCII-safe download filename (name.mp3, name_1.mp3, name_2.mp3...)
+    plus a readable display title. Falls back to novel_<job_id>.mp3 if no ASCII slug remains.
+    """
+    raw = re.split(r"[/\\]", (custom_name or "").strip())[-1]
+    raw = re.sub(r"[\x00-\x1f\x7f]+", "", raw).strip()
+    for ext in (".mp3", ".txt"):
+        if raw.lower().endswith(ext):
+            raw = raw[:-len(ext)].strip()
+
+    display_title = re.sub(r'[<>:"/\\|?*]+', "", raw).strip()[:80]
+
+    ascii_norm = unicodedata.normalize("NFKD", raw).encode("ascii", "ignore").decode("ascii")
+    ascii_clean = re.sub(r"[^A-Za-z0-9 _-]+", "", ascii_norm).strip()
+    slug = re.sub(r"[\s_]+", "_", ascii_clean)[:52].strip("._-")
+
+    if not slug:
+        return f"novel_{job_id}.mp3", display_title or f"Job {job_id[:6]}"
+
+    if slug.upper() in _WIN_RESERVED:
+        slug = f"audio_{slug}"
+
+    taken = {str(j.get("filename", "")).lower() for j in JOBS.values()}
+    candidate = f"{slug}.mp3"
+    if candidate.lower() not in taken:
+        return candidate, display_title or slug
+
+    counter = 1
+    while True:
+        numbered = f"{slug}_{counter}.mp3"
+        if numbered.lower() not in taken:
+            return numbered, f"{display_title or slug}_{counter}"
+        counter += 1
+
+
+def _decode_txt_bytes(raw: bytes) -> str:
+    """Decode uploaded .txt: UTF-8/16 (BOM or not), then legacy encodings (GBK/Big5/CP1252)."""
+    if not raw:
+        return ""
+    if raw.startswith(codecs.BOM_UTF8):
+        text = raw.decode("utf-8-sig", errors="replace")
+    elif raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        text = raw.decode("utf-16", errors="replace")
+    else:
+        if b"\x00" in raw[:4096]:
+            raise ValueError("File appears to be binary, not a plain text (.txt) file.")
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            text = None
+            if _cn_from_bytes is not None:
+                try:
+                    best = _cn_from_bytes(raw).best()
+                    if best is not None:
+                        text = str(best)
+                except Exception:
+                    text = None
+            if text is None:
+                try:
+                    text = raw.decode("cp1252")
+                except UnicodeDecodeError:
+                    text = raw.decode("latin-1")
+    text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\x00", "")
+    return text.lstrip("\ufeff")
+
+
+# ── Text splitting ───────────────────────────────────────────────────────────
+
+def is_mostly_hindi(text: str) -> bool:
+    """True when Devanagari is > 45% of letters (and > 5 chars)."""
+    hindi = len(re.findall(r"[\u0900-\u097f]", text))
+    if hindi <= 5:
+        return False
+    letters = len(re.findall(r"[^\W\d_]", text))
+    return (hindi / max(letters, 1)) > 0.45
+
+
+def _hard_wrap(s: str, max_chars: int) -> list[str]:
+    """Cut an over-long run at the best nearby break instead of mid-word."""
+    out = []
+    while len(s) > max_chars:
+        window = s[:max_chars]
+        cut = max(
+            window.rfind(" "), window.rfind("\u3000"), window.rfind("，"),
+            window.rfind("、"), window.rfind(","), window.rfind(";"),
+        )
+        if cut < max_chars // 2:
+            cut = max_chars
         else:
+            cut += 1
+        out.append(s[:cut].strip())
+        s = s[cut:]
+    if s.strip():
+        out.append(s.strip())
+    return [x for x in out if x]
+
+
+_SENT_SPLIT = re.compile(r"(?<=[!?\u0964\u0965\u3002\uff01\uff1f])\s*|(?<=\.)(?=\s)\s*|\n+")
+
+
+def split_for_translate(text: str, max_chars: int = MAX_TRANSLATE_CHARS) -> list[str]:
+    sentences = [s.strip() for s in _SENT_SPLIT.split(text.strip()) if s and s.strip()]
+    chunks: list[str] = []
+    current = ""
+    for s in sentences:
+        if len(s) > max_chars:
             if current:
                 chunks.append(current)
-            # Sentence itself is too long — hard-split
-            if len(s) > max_chars:
-                for i in range(0, len(s), max_chars):
-                    chunks.append(s[i : i + max_chars])
                 current = ""
-            else:
-                current = s
+            chunks.extend(_hard_wrap(s, max_chars))
+        elif len(current) + len(s) + 1 <= max_chars:
+            current = (current + " " + s).strip()
+        else:
+            chunks.append(current)
+            current = s
     if current:
         chunks.append(current)
     return chunks
 
 
-def split_for_tts(text: str, max_chars: int = MAX_TTS_CHARS):
-    """
-    Split Hindi (or any) text into ≤ max_chars chunks suitable for the
-    Google TTS endpoint.  Priority: sentence endings → clause markers → space.
-    """
+_TTS_SPLIT = re.compile(r"((?:[\u0964\u0965!?\n\u3002\uff01\uff1f]|(?<!\d)\.(?!\d))+)")
+
+
+def split_for_tts(text: str, max_chars: int = MAX_TTS_CHARS) -> list[str]:
+    """Split Hindi text into <= max_chars chunks: sentence ends -> clause marks -> spaces."""
     if not text:
         return []
-
-    # First pass: split on sentence-ending punctuation, keeping the delimiter
-    raw = re.split(r"([।\.!?\n]+)", text)
+    raw = _TTS_SPLIT.split(text)
     sentences = []
     for i in range(0, len(raw) - 1, 2):
         joined = (raw[i] + raw[i + 1]).strip()
@@ -94,12 +509,11 @@ def split_for_tts(text: str, max_chars: int = MAX_TTS_CHARS):
     if len(raw) % 2 == 1 and raw[-1].strip():
         sentences.append(raw[-1].strip())
 
-    chunks, current = [], ""
+    chunks: list[str] = []
+    current = ""
     for s in sentences:
         if len(s) > max_chars:
-            # Sentence too long — split further at clause markers
-            clauses = re.split(r"([,;:—–\s]+)", s)
-            for c in clauses:
+            for c in re.split(r"([,;:\u2014\u2013\s]+)", s):
                 if not c:
                     continue
                 if len(current) + len(c) <= max_chars:
@@ -108,11 +522,7 @@ def split_for_tts(text: str, max_chars: int = MAX_TTS_CHARS):
                     if current.strip():
                         chunks.append(current.strip())
                     if len(c) > max_chars:
-                        # Absolute hard split
-                        for i in range(0, len(c), max_chars):
-                            part = c[i : i + max_chars].strip()
-                            if part:
-                                chunks.append(part)
+                        chunks.extend(_hard_wrap(c, max_chars))
                         current = ""
                     else:
                         current = c
@@ -122,266 +532,759 @@ def split_for_tts(text: str, max_chars: int = MAX_TTS_CHARS):
             if current.strip():
                 chunks.append(current.strip())
             current = s
-
     if current.strip():
         chunks.append(current.strip())
     return [c for c in chunks if c.strip()]
 
 
-# ── Translation ───────────────────────────────────────────────────────────────
+def _speakable(chunk: str) -> bool:
+    """Skip punctuation-only chunks like '***', '---', '...'."""
+    return any(ch.isalnum() for ch in chunk)
 
-def _clients5_post(chunk: str) -> str | None:
-    try:
-        r = requests.post(
-            "https://clients5.google.com/translate_a/t?client=dict-chrome-ex",
-            data={"sl": "en", "tl": "hi", "q": chunk},
-            headers=HEADERS,
-            timeout=12,
+
+# ── HTTP layer (proxy-aware, requests or curl_cffi) ──────────────────────────
+
+def _do_http(method: str, url: str, proxy: str | None, **kw):
+    proxies = proxy_manager.get_requests_proxies(proxy)
+    use_cffi = proxy_manager.http_client == "curl_cffi" and HAS_CURL_CFFI and cffi_requests is not None
+    if use_cffi:
+        return cffi_requests.request(
+            method, url, headers=CFFI_HEADERS, proxies=proxies,
+            impersonate="chrome", timeout=20 if proxy else 15, **kw,
         )
-        if r.status_code == 200:
-            data = r.json()
-            # Response can be: [["translated", ...]] or ["translated", ...]
-            if isinstance(data, list) and data:
-                first = data[0]
-                if isinstance(first, list) and first:
-                    return first[0]
-                if isinstance(first, str):
-                    return " ".join(str(x) for x in data if isinstance(x, str))
-    except Exception:
-        pass
-    return None
+    return requests.request(
+        method, url, headers=HEADERS, proxies=proxies,
+        timeout=(8, 20) if proxy else (8, 15), **kw,
+    )
 
 
-def _clients5_get(chunk: str) -> str | None:
+def _request(method: str, url: str, validator=None, job_id: str | None = None, **kw):
+    """HTTP call with proxy rotation, health reporting, global pacing and backoff."""
+    tried: set = set()
+    last_err = "unknown error"
+    proxied = proxy_manager.is_active()
+    attempts = PROXY_ATTEMPTS if proxied else MAX_RETRIES
+
+    for i in range(attempts):
+        _check_job_control(job_id)
+        proxy = proxy_manager.get_proxy_url(exclude=tried)
+        if proxied and proxy is None and not proxy_manager.fallback_direct:
+            raise UpstreamError(f"No usable proxy available (last error: {last_err})")
+        if proxied and proxy is not None and i == attempts - 1 and proxy_manager.fallback_direct:
+            proxy = None
+
+        label = mask(proxy)
+        retry_after = 0.0
+        _pace()
+        try:
+            r = _do_http(method, url, proxy, **kw)
+            if r.status_code == 200 and (validator is None or validator(r)):
+                proxy_manager.report_success(proxy)
+                return r
+            if r.status_code == 200:
+                last_err = f"Invalid/blocked response via {label}"
+            else:
+                last_err = f"HTTP {r.status_code} via {label}"
+                if r.status_code == 429:
+                    try:
+                        retry_after = min(float(r.headers.get("Retry-After", 0)), BACKOFF_MAX)
+                    except (TypeError, ValueError):
+                        pass
+        except JobCancelledError:
+            raise
+        except Exception as e:
+            last_err = f"{type(e).__name__} via {label}: {str(e)[:120]}"
+
+        log.warning("attempt %d/%d failed: %s", i + 1, attempts, last_err)
+        if proxy:
+            tried.add(proxy)
+            proxy_manager.report_failure(proxy)
+        if i < attempts - 1:
+            base = 0.6 if proxy else BACKOFF_BASE
+            delay = min(max(retry_after, base * (2 ** min(i, 4))), BACKOFF_MAX) * random.uniform(0.8, 1.2)
+            _sleep_ctl(delay, job_id)
+    raise UpstreamError(last_err)
+
+
+# ── Translation (auto-detect any source language -> Hindi) ───────────────────
+
+def _clients5_translate(chunk: str, job_id: str | None = None) -> str:
+    r = _request(
+        "POST",
+        "https://clients5.google.com/translate_a/t?client=dict-chrome-ex",
+        data={"sl": "auto", "tl": "hi", "q": chunk},
+        job_id=job_id,
+    )
+    data = r.json()
+    if isinstance(data, list) and data:
+        first = data[0]
+        if isinstance(first, list) and first and isinstance(first[0], str):
+            return first[0]
+        if isinstance(first, str):
+            return " ".join(x for x in data if isinstance(x, str))
+    raise UpstreamError("Unrecognised clients5 response")
+
+
+def _gtx_translate(chunk: str, job_id: str | None = None) -> str:
+    r = _request(
+        "POST",
+        "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=hi&dt=t",
+        data={"q": chunk},
+        job_id=job_id,
+    )
+    data = r.json()
+    text = "".join(seg[0] for seg in (data[0] or []) if seg and seg[0])
+    if not text:
+        raise UpstreamError("Empty translation returned")
+    return text
+
+
+def _looks_truncated(src: str, out: str) -> bool:
+    """clients5 sometimes returns only the first sentence of a multi-sentence chunk."""
+    cjk = len(re.findall(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]", src))
+    if cjk > len(src) * 0.3 or len(src) < 200:
+        return False
+    return len(out) < len(src) * 0.25
+
+
+def _translate_chunk(chunk: str, job_id: str | None = None) -> str:
     try:
-        r = requests.get(
-            "https://clients5.google.com/translate_a/t"
-            "?client=dict-chrome-ex&sl=en&tl=hi&q=" + urllib.parse.quote(chunk),
-            headers=HEADERS,
-            timeout=12,
-        )
-        if r.status_code == 200:
-            data = r.json()
-            if isinstance(data, list) and data:
-                first = data[0]
-                if isinstance(first, list) and first:
-                    return first[0]
-                if isinstance(first, str):
-                    return " ".join(str(x) for x in data if isinstance(x, str))
-    except Exception:
-        pass
-    return None
+        out = _clients5_translate(chunk, job_id=job_id)
+        if not _looks_truncated(chunk, out):
+            return out
+        log.warning("clients5 result looks truncated; retrying with gtx")
+    except JobCancelledError:
+        raise
+    except Exception as e:
+        log.warning("clients5 translate failed (%s); trying gtx", e)
+    return _gtx_translate(chunk, job_id=job_id)
 
 
-def _gtx_translate(chunk: str) -> str | None:
-    try:
-        r = requests.get(
-            "https://translate.googleapis.com/translate_a/single"
-            "?client=gtx&sl=en&tl=hi&dt=t&q=" + urllib.parse.quote(chunk),
-            headers=HEADERS,
-            timeout=12,
-        )
-        if r.status_code == 200:
-            return "".join(seg[0] for seg in r.json()[0] if seg and seg[0])
-    except Exception:
-        pass
-    return None
-
-
-def _translate_chunk(chunk: str) -> str:
-    result = _clients5_post(chunk) or _clients5_get(chunk) or _gtx_translate(chunk)
-    if result:
-        return result
-    raise RuntimeError("All translation endpoints failed.")
-
-
-def translate_text(english_text: str) -> str:
-    parts = split_for_translate(english_text)
+def translate_text(source_text: str, job_id: str) -> str:
+    parts = split_for_translate(source_text)
+    total = len(parts)
     translated = []
-    for chunk in parts:
-        for attempt in range(MAX_RETRIES):
-            try:
-                translated.append(_translate_chunk(chunk))
-                break
-            except Exception:
-                if attempt < MAX_RETRIES - 1:
-                    time.sleep(1 + attempt)
-        else:
-            raise RuntimeError("Translation failed after all retries.")
-        time.sleep(REQUEST_DELAY_TRANS)
+    for n, chunk in enumerate(parts, 1):
+        _check_job_control(job_id)
+        _set_job(
+            job_id,
+            status="translating",
+            done_parts=n - 1,
+            total_parts=total,
+            message=f"Translating to Hindi ({n - 1}/{total})\u2026",
+        )
+        try:
+            translated.append(_translate_chunk(chunk, job_id=job_id))
+        except JobCancelledError:
+            raise
+        except Exception as e:
+            raise UpstreamError(f"Translation failed on part {n}/{total}: {e}") from e
+        _set_job(job_id, done_parts=n, message=f"Translating to Hindi ({n}/{total})\u2026")
+        _sleep_ctl(REQUEST_DELAY_TRANS, job_id)
     return "\n".join(translated)
 
 
-# ── TTS ───────────────────────────────────────────────────────────────────────
+# ── TTS ──────────────────────────────────────────────────────────────────────
 
-def _fetch_tts_chunk(chunk: str) -> bytes:
-    url = (
-        "https://translate.google.com/translate_tts"
-        "?ie=UTF-8&tl=hi&client=tw-ob&q=" + urllib.parse.quote(chunk)
-    )
-    for attempt in range(MAX_RETRIES):
-        try:
-            r = requests.get(url, headers=HEADERS, timeout=15)
-            if r.status_code == 200 and r.content:
-                return r.content
-        except Exception:
-            pass
-        time.sleep(1 + attempt)
-    raise RuntimeError(f"TTS failed for chunk: {chunk[:30]!r}")
+def _is_valid_tts(resp) -> bool:
+    if not resp.content or len(resp.content) <= 50:
+        return False
+    ct = (resp.headers.get("Content-Type") or "").lower()
+    if ct and not (ct.startswith("audio") or "octet-stream" in ct):
+        return False
+    head = resp.content[:20].lstrip().lower()
+    return not head.startswith((b"<!doctype", b"<html", b"{"))
 
 
-def synthesize_to_mp3(hindi_text: str, filepath: str) -> int:
-    """
-    Write a Hindi MP3 to filepath.  Uses a .tmp file so that a partial
-    download never leaves a corrupt file on disk.
-    """
-    chunks = split_for_tts(hindi_text)
-    if not chunks:
-        raise ValueError("No text chunks to synthesise.")
+def _fetch_tts_chunk(chunk: str, job_id: str | None = None) -> bytes:
+    url = "https://translate.google.com/translate_tts?ie=UTF-8&tl=hi&client=tw-ob&q=" + urllib.parse.quote(chunk)
+    return _request("GET", url, validator=_is_valid_tts, job_id=job_id).content
 
-    tmp_path = filepath + ".tmp"
+
+def synthesize_chunks(chunks: list[str], tmp_path: str, job_id: str, start: int, start_bytes: int) -> None:
+    """Append audio for chunks[start:] to tmp_path. Progress is checkpointed so Retry can resume."""
+    total = len(chunks)
+    with open(tmp_path, "r+b" if start > 0 else "wb") as f:
+        if start > 0:
+            f.truncate(start_bytes)
+            f.seek(start_bytes)
+        for n in range(start, total):
+            _check_job_control(job_id)
+            _set_job(
+                job_id,
+                status="synthesizing",
+                done_chunks=n,
+                total_chunks=total,
+                message=f"Synthesising Hindi audio ({n}/{total} chunks)\u2026",
+            )
+            try:
+                data = _fetch_tts_chunk(chunks[n], job_id=job_id)
+            except JobCancelledError:
+                raise
+            except Exception as e:
+                raise UpstreamError(f"Audio failed on chunk {n + 1}/{total}: {e}") from e
+            f.write(data)
+            f.flush()
+            _set_job(
+                job_id,
+                done_chunks=n + 1,
+                tmp_bytes=f.tell(),
+                message=f"Synthesising Hindi audio ({n + 1}/{total} chunks)\u2026",
+            )
+            _sleep_ctl(REQUEST_DELAY_TTS, job_id)
+
+
+# ── Background job runner ────────────────────────────────────────────────────
+
+def _run_job(job_id: str) -> None:
     try:
-        with open(tmp_path, "wb") as f:
-            for chunk in chunks:
-                f.write(_fetch_tts_chunk(chunk))
-                time.sleep(REQUEST_DELAY_TTS)
-        os.replace(tmp_path, filepath)   # atomic on same filesystem
-    except Exception:
-        try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
-        raise
+        _check_job_control(job_id)
+        with JOBS_LOCK:
+            job = JOBS.get(job_id)
+            if not job:
+                raise JobCancelledError()
+            mode = job["mode"]
+            tmp_path = _audio_path(job, tmp=True)
+            final_path = _audio_path(job)
 
-    return len(chunks)
+        hindi_text = _read_text(job_id, "hi")
+        if hindi_text is None:
+            input_text = _read_text(job_id, "in")
+            if not input_text:
+                raise ValueError("The original text is no longer on the server. Please upload it again.")
+            if mode == "hi_direct":
+                needs_translation = False
+            elif mode in ("en_to_hi", "translate_to_hi"):
+                needs_translation = True
+            else:
+                needs_translation = not is_mostly_hindi(input_text)
+            hindi_text = translate_text(input_text, job_id) if needs_translation else input_text
+            _write_text(job_id, "hi", hindi_text)
+
+        chunks = [c for c in split_for_tts(hindi_text) if _speakable(c)]
+        if not chunks:
+            raise ValueError("Nothing to speak: the text has no letters or digits.")
+
+        with JOBS_LOCK:
+            job = JOBS.get(job_id)
+            if not job:
+                raise JobCancelledError()
+            start = int(job.get("done_chunks") or 0)
+            start_bytes = int(job.get("tmp_bytes") or 0)
+            valid = (
+                0 < start < len(chunks)
+                and start_bytes > 0
+                and os.path.isfile(tmp_path)
+                and os.path.getsize(tmp_path) >= start_bytes
+            )
+            if not valid:
+                start, start_bytes = 0, 0
+            job.update(done_chunks=start, tmp_bytes=start_bytes, total_chunks=len(chunks))
+
+        synthesize_chunks(chunks, tmp_path, job_id, start, start_bytes)
+
+        with JOBS_LOCK:
+            job = JOBS.get(job_id)
+            ctrl = JOB_CONTROLS.get(job_id)
+            if not job or not ctrl or ctrl["cancel"].is_set():
+                raise JobCancelledError()
+            os.replace(tmp_path, final_path)
+            job.update(
+                status="done",
+                message="Complete",
+                chunk_count=len(chunks),
+                file_size_mb=round(os.path.getsize(final_path) / (1024 * 1024), 2),
+                updated_at=time.time(),
+            )
+        _remove_quiet(_text_path(job_id, "in"))
+        _save_state()
+    except JobCancelledError:
+        log.info("Job %s cancelled/deleted.", job_id)
+        _remove_job_files(job_id)
+    except Exception as e:
+        log.error("Job %s failed:\n%s", job_id, traceback.format_exc())
+        _set_job(job_id, status="error", message=str(e) or type(e).__name__)
+        _save_state()
 
 
-# ── Routes ────────────────────────────────────────────────────────────────────
+def _new_controls(job_id: str) -> None:
+    pause_ev = threading.Event()
+    pause_ev.set()
+    JOB_CONTROLS[job_id] = {"pause": pause_ev, "cancel": threading.Event()}
+
+
+def _active_count() -> int:
+    return sum(1 for j in JOBS.values() if j.get("status") in ACTIVE_STATUSES)
+
+
+def _enqueue_job(input_text: str, mode: str, custom_name: str) -> dict:
+    job_id = uuid.uuid4().hex[:16]
+    _write_text(job_id, "in", input_text)
+    now = time.time()
+    with JOBS_LOCK:
+        if _active_count() >= MAX_ACTIVE_JOBS:
+            _remove_job_files(job_id)
+            raise QueueFullError(f"Too many active jobs ({MAX_ACTIVE_JOBS}). Wait for some to finish or clear them.")
+        filename, title = _build_download_name(custom_name, job_id)
+        _new_controls(job_id)
+        JOBS[job_id] = {
+            "job_id": job_id,
+            "title": title,
+            "filename": filename,
+            "file": f"{job_id}.mp3",
+            "mode": mode,
+            "status": "queued",
+            "message": "Queued\u2026",
+            "done_parts": 0,
+            "total_parts": 0,
+            "done_chunks": 0,
+            "total_chunks": 0,
+            "tmp_bytes": 0,
+            "created_at": now,
+            "updated_at": now,
+        }
+    _save_state()
+    JOB_EXECUTOR.submit(_run_job, job_id)
+    return {"job_id": job_id, "title": title, "filename": filename}
+
+
+def _public(job: dict) -> dict:
+    out = {k: v for k, v in job.items() if k not in ("file", "tmp_bytes", "paused_from")}
+    if job.get("status") == "done":
+        out["audio_url"] = f"/audio/{job['job_id']}"
+        out["download_url"] = f"/download/{job['job_id']}"
+    if job.get("status") == "error":
+        out["can_retry"] = os.path.isfile(_text_path(job["job_id"], "hi")) or os.path.isfile(_text_path(job["job_id"], "in"))
+    return out
+
+
+# ── Guards & headers ─────────────────────────────────────────────────────────
+
+def _proxy_admin_token() -> str:
+    return os.environ.get("PROXY_ADMIN_TOKEN", "")
+
+
+_GUARDED_PREFIXES = ("/api/proxy", "/api/diag")
+
+
+@app.before_request
+def _before():
+    if request.path in ("/ping", "/health"):
+        return None
+    _ensure_started()
+
+    if request.path.startswith(_GUARDED_PREFIXES):
+        token = _proxy_admin_token()
+        if token:
+            supplied = request.headers.get("X-Admin-Token") or ""
+            if not hmac.compare_digest(supplied.encode("utf-8"), token.encode("utf-8")):
+                return jsonify({"status": "error", "message": "Admin token required."}), 401
+    return None
+
+
+@app.after_request
+def _after(resp):
+    if resp.mimetype == "application/json" or request.path == "/":
+        resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.errorhandler(413)
+def _too_large(_err):
+    return jsonify({"status": "error", "message": "Upload too large (max 10 MB total)."}), 413
+
+
+# ── Proxy settings & diagnostics API ─────────────────────────────────────────
+
+@app.route("/api/proxy", methods=["GET"])
+def api_proxy_get():
+    return jsonify({"config": proxy_manager.get_config(), "status": proxy_manager.get_status()})
+
+
+@app.route("/api/proxy/save", methods=["POST"])
+def api_proxy_save():
+    data = request.get_json(force=True, silent=True) or {}
+    try:
+        proxy_manager.update_config(data)
+    except Exception as e:
+        return jsonify({"status": "error", "message": str(e)}), 500
+    return jsonify({
+        "status": "ok",
+        "config": proxy_manager.get_config(),
+        "proxy_status": proxy_manager.get_status(),
+    })
+
+
+@app.route("/api/proxy/toggle", methods=["POST"])
+def api_proxy_toggle():
+    data = request.get_json(force=True, silent=True) or {}
+    proxy_manager.update_config({"enabled": bool(data.get("enabled", not proxy_manager.enabled))})
+    return jsonify({"status": "ok", "proxy_status": proxy_manager.get_status()})
+
+
+@app.route("/api/proxy/test", methods=["POST"])
+def api_proxy_test():
+    """
+    Test proxies. Body may specify:
+      - {"proxy": "http://..."}     -> test one specific proxy
+      - {"source": "webshare"}      -> test configured Webshare/env proxies only
+      - {"source": "free_proxy"}    -> test scraped Free-Proxy pool (scraping on demand if empty)
+      - {} or {"source": "all"}     -> test active/configured + cached free proxies
+    """
+    data = request.get_json(force=True, silent=True) or {}
+    target = (data.get("proxy") or "").strip()
+    if target:
+        return jsonify({"status": "ok", "results": [proxy_manager.test_proxy(target)]})
+
+    source = (data.get("source") or "all").strip().lower()
+    if source == "webshare":
+        pool = proxy_manager.configured_proxies()[:5]
+        if not pool:
+            return jsonify({"status": "error", "message": "No Webshare proxies configured. Add one first."}), 400
+    elif source == "free_proxy":
+        if not HAS_FREE_PROXY and not proxy_manager._free_proxy_pool:
+            return jsonify({"status": "error", "message": "free-proxy package is not installed."}), 400
+        if not proxy_manager._free_proxy_pool:
+            for _ in range(3):
+                proxy_manager.scrape_free_proxy()
+        pool = list(proxy_manager._free_proxy_pool)[:5]
+        if not pool:
+            err = proxy_manager.last_scrape_error or "Could not scrape any working free proxies right now."
+            return jsonify({"status": "error", "message": err}), 400
+    else:
+        pool = proxy_manager.active_pool()[:5] if proxy_manager.is_active() else proxy_manager.configured_proxies()[:5]
+        if not pool:
+            pool = proxy_manager.configured_proxies()[:5]
+        if not pool:
+            return jsonify({"status": "error", "message": "No proxies to test. Add some first."}), 400
+
+    return jsonify({
+        "status": "ok",
+        "source": source,
+        "results": [proxy_manager.test_proxy(p) for p in pool],
+        "proxy_status": proxy_manager.get_status(),
+    })
+
+
+@app.route("/api/proxy/scrape", methods=["POST"])
+def api_proxy_scrape():
+    data = request.get_json(force=True, silent=True) or {}
+    use_fp = bool(data.get("free_proxy", proxy_manager.use_free_proxy))
+    out = {"free_proxy": None, "proxies": []}
+    if use_fp:
+        if not HAS_FREE_PROXY:
+            out["free_proxy"] = "not installed (pip install free-proxy)"
+        else:
+            found = []
+            for _ in range(3):
+                p = proxy_manager.scrape_free_proxy()
+                if p and p not in found:
+                    found.append(p)
+            out["free_proxy"] = len(found)
+            out["proxies"] = list(proxy_manager._free_proxy_pool)
+    return jsonify({
+        "status": "ok",
+        "scraped": out,
+        "error": proxy_manager.last_scrape_error,
+        "proxy_status": proxy_manager.get_status(),
+    })
+
+
+@app.route("/api/diag")
+def api_diag():
+    """Thread dump for debugging hangs (same protection as proxy API)."""
+    frames = sys._current_frames()
+    lines = []
+    for t in threading.enumerate():
+        lines.append(f"--- {t.name} (daemon={t.daemon})")
+        fr = frames.get(t.ident)
+        if fr:
+            lines.extend(x.rstrip() for x in traceback.format_stack(fr)[-6:])
+    return app.response_class("\n".join(lines), mimetype="text/plain")
+
+
+# ── Pages & job creation ─────────────────────────────────────────────────────
 
 @app.route("/")
 def index():
-    cleanup_old_audio()
     return render_template("index.html")
+
+
+def _read_mode(value) -> str:
+    value = (value or "auto").strip()
+    return value if value in VALID_MODES else "auto"
 
 
 @app.route("/process", methods=["POST"])
 def process():
-    cleanup_old_audio()
-
-    # Accept both JSON body and multipart/form-data
-    if request.is_json:
-        data = request.get_json(force=True, silent=True) or {}
-    else:
-        data = request.form.to_dict()
-
-    input_text = (data.get("text") or "").strip()
-    mode       = (data.get("mode") or "auto").strip()
+    data = (request.get_json(force=True, silent=True) or {}) if request.is_json else request.form.to_dict()
+    input_text = (data.get("text") or "").replace("\r\n", "\n").strip()
+    mode = _read_mode(data.get("mode"))
+    custom_name = (data.get("filename") or "").strip()
 
     if not input_text:
         return jsonify({"status": "error", "message": "Text cannot be empty."}), 400
-
-    try:
-        if mode == "hi_direct":
-            needs_translation = False
-        elif mode == "en_to_hi":
-            needs_translation = True
-        else:  # "auto"
-            needs_translation = not is_mostly_hindi(input_text)
-
-        hindi_text = translate_text(input_text) if needs_translation else input_text
-
-        audio_id  = uuid.uuid4().hex[:12]
-        filename  = f"novel_{audio_id}.mp3"
-        filepath  = os.path.join(AUDIO_DIR, filename)
-
-        chunk_count  = synthesize_to_mp3(hindi_text, filepath)
-        file_size_mb = round(os.path.getsize(filepath) / (1024 * 1024), 2)
-
+    if len(input_text) > MAX_INPUT_CHARS:
         return jsonify({
-            "status":      "success",
-            "hindi_text":  hindi_text,
-            "audio_url":   f"/static/audio/{filename}",
-            "download_url": f"/download/{filename}",
-            "filename":    filename,
-            "chunk_count": chunk_count,
-            "file_size_mb": file_size_mb,
-        })
-    except Exception as e:
-        return jsonify({"status": "error", "message": str(e)}), 500
-
-
-@app.route("/download/<path:filename>")
-def download_audio(filename):
-    return send_from_directory(
-        AUDIO_DIR, filename, as_attachment=True, download_name=filename
-    )
-
-
-@app.route("/delete/<path:filename>", methods=["POST"])
-def delete_audio(filename):
-    # Security: only touch files that match our naming convention
-    basename = os.path.basename(filename)
-    if not (basename.startswith("novel_") and basename.endswith(".mp3")):
-        return jsonify({"status": "error", "message": "Invalid file."}), 400
-    filepath = os.path.join(AUDIO_DIR, basename)
+            "status": "error",
+            "message": f"Text too long ({len(input_text):,} chars). Maximum is {MAX_INPUT_CHARS:,} chars per run.",
+        }), 400
     try:
-        if os.path.isfile(filepath):
-            os.remove(filepath)
-        return jsonify({"status": "deleted"})
-    except Exception as e:
-        return jsonify({"status": "error", "message": str(e)}), 500
+        info = _enqueue_job(input_text, mode, custom_name)
+    except QueueFullError as e:
+        return jsonify({"status": "error", "message": str(e)}), 429
+    return jsonify({"status": "processing", **info}), 202
+
+
+@app.route("/process-files", methods=["POST"])
+def process_files():
+    """Upload one or more .txt files; each becomes its own background job named after the file."""
+    files = request.files.getlist("files") or request.files.getlist("file")
+    files = [f for f in files if f and (f.filename or "").strip()]
+    if not files:
+        return jsonify({"status": "error", "message": "Please select at least one .txt file."}), 400
+    if len(files) > MAX_FILES_PER_UPLOAD:
+        return jsonify({
+            "status": "error",
+            "message": f"Too many files ({len(files)}). Maximum is {MAX_FILES_PER_UPLOAD} per upload.",
+        }), 400
+
+    mode = _read_mode(request.form.get("mode"))
+    override_name = (request.form.get("filename") or "").strip()
+
+    queued, errors = [], []
+    for idx, f in enumerate(files):
+        base_name = re.split(r"[/\\]", (f.filename or f"file_{idx + 1}.txt").strip())[-1]
+        if not base_name.lower().endswith(".txt"):
+            errors.append(f"{base_name}: only .txt files are supported.")
+            continue
+        try:
+            text = _decode_txt_bytes(f.read()).strip()
+        except ValueError as e:
+            errors.append(f"{base_name}: {e}")
+            continue
+        if not text:
+            errors.append(f"{base_name}: file is empty.")
+            continue
+        if len(text) > MAX_INPUT_CHARS:
+            errors.append(f"{base_name}: too long ({len(text):,} chars, max {MAX_INPUT_CHARS:,}).")
+            continue
+
+        name = override_name if (len(files) == 1 and override_name) else base_name
+        try:
+            queued.append(_enqueue_job(text, mode, name))
+        except QueueFullError as e:
+            errors.append(f"{base_name}: {e}")
+            break
+
+    if not queued:
+        return jsonify({"status": "error", "message": " | ".join(errors) or "No valid .txt files."}), 400
+    return jsonify({"status": "processing", "jobs": queued, "job_id": queued[0]["job_id"], "errors": errors}), 202
+
+
+# ── Global Job / File APIs (single source of truth) ──────────────────────────
+
+@app.route("/status/<job_id>")
+def job_status(job_id):
+    with JOBS_LOCK:
+        job = dict(JOBS[job_id]) if job_id in JOBS else None
+    if not job:
+        return jsonify({"status": "error", "message": "Job not found, deleted or expired."}), 404
+    if job["status"] == "done" and not os.path.isfile(_audio_path(job)):
+        _drop_job(job_id)
+        return jsonify({"status": "error", "message": "The audio file is no longer available."}), 404
+    payload = _public(job)
+    if job["status"] == "done":
+        payload["hindi_text"] = _read_text(job_id, "hi") or ""
+    return jsonify(payload), 200
+
+
+@app.route("/jobs")
+def list_jobs():
+    """All jobs (newest first). `stored` = finished jobs whose MP3 exists."""
+    with JOBS_LOCK:
+        all_jobs = [dict(j) for j in JOBS.values()]
+    items, gone = [], []
+    for j in all_jobs:
+        if j["status"] == "done" and not os.path.isfile(_audio_path(j)):
+            gone.append(j["job_id"])
+            continue
+        items.append(_public(j))
+    for jid in gone:
+        _drop_job(jid)
+    items.sort(key=lambda j: j.get("created_at", 0), reverse=True)
+    running = sum(1 for j in items if j["status"] in ACTIVE_STATUSES)
+    stored = sum(1 for j in items if j["status"] == "done")
+    return jsonify({"status": "ok", "jobs": items, "count": len(items), "running": running, "stored": stored})
 
 
 @app.route("/files")
 def list_files():
-    """Return all stored audio files sorted newest-first."""
-    try:
-        entries = []
-        for name in os.listdir(AUDIO_DIR):
-            if not (name.startswith("novel_") and name.endswith(".mp3")):
-                continue
-            fpath = os.path.join(AUDIO_DIR, name)
-            if not os.path.isfile(fpath):
-                continue
-            stat = os.stat(fpath)
-            entries.append({
-                "filename":     name,
-                "size_kb":      round(stat.st_size / 1024),
-                "mtime":        int(stat.st_mtime),
-                "audio_url":    f"/static/audio/{name}",
-                "download_url": f"/download/{name}",
-            })
-        # Newest first
-        entries.sort(key=lambda x: x["mtime"], reverse=True)
-        return jsonify({"status": "ok", "files": entries, "count": len(entries)})
-    except Exception as e:
-        return jsonify({"status": "error", "message": str(e)}), 500
+    """Finished audio - derived directly from jobs so Stored & Jobs always match."""
+    entries = []
+    with JOBS_LOCK:
+        done_jobs = [dict(j) for j in JOBS.values() if j.get("status") == "done"]
+    for j in done_jobs:
+        try:
+            st = os.stat(_audio_path(j))
+        except OSError:
+            continue
+        entries.append({
+            "job_id": j["job_id"],
+            "filename": j["filename"],
+            "title": j.get("title"),
+            "size_kb": round(st.st_size / 1024),
+            "mtime": int(st.st_mtime),
+            "audio_url": f"/audio/{j['job_id']}",
+            "download_url": f"/download/{j['job_id']}",
+        })
+    entries.sort(key=lambda x: x["mtime"], reverse=True)
+    return jsonify({"status": "ok", "files": entries, "count": len(entries)})
+
+
+@app.route("/jobs/<job_id>/pause", methods=["POST"])
+def pause_job(job_id):
+    with JOBS_LOCK:
+        job, ctrl = JOBS.get(job_id), JOB_CONTROLS.get(job_id)
+        if not job or not ctrl:
+            return jsonify({"status": "error", "message": "Job not found."}), 404
+        if job["status"] not in RUNNING_STATUSES:
+            return jsonify({"status": "error", "message": f"Cannot pause a job that is '{job['status']}'."}), 400
+        job["paused_from"] = job["status"]
+        job["status"] = "paused"
+        job["message"] = "Paused \u2014 " + str(job.get("message", "")).replace("Paused \u2014 ", "")
+        job["updated_at"] = time.time()
+        ctrl["pause"].clear()
+    _DIRTY.set()
+    return jsonify({"status": "ok", "job_status": "paused"})
+
+
+@app.route("/jobs/<job_id>/resume", methods=["POST"])
+def resume_job(job_id):
+    with JOBS_LOCK:
+        job, ctrl = JOBS.get(job_id), JOB_CONTROLS.get(job_id)
+        if not job or not ctrl:
+            return jsonify({"status": "error", "message": "Job not found."}), 404
+        if job["status"] != "paused":
+            return jsonify({"status": "error", "message": "Job is not paused."}), 400
+        job["status"] = job.get("paused_from") or "synthesizing"
+        job["message"] = "Resuming\u2026"
+        job["updated_at"] = time.time()
+        ctrl["pause"].set()
+        new_status = job["status"]
+    _DIRTY.set()
+    return jsonify({"status": "ok", "job_status": new_status})
+
+
+@app.route("/jobs/<job_id>/retry", methods=["POST"])
+def retry_job(job_id):
+    """Re-run a failed/interrupted job, resuming from the last finished audio chunk when possible."""
+    with JOBS_LOCK:
+        job = JOBS.get(job_id)
+        if not job:
+            return jsonify({"status": "error", "message": "Job not found."}), 404
+        if job["status"] != "error":
+            return jsonify({"status": "error", "message": "Only failed jobs can be retried."}), 400
+        if not (os.path.isfile(_text_path(job_id, "hi")) or os.path.isfile(_text_path(job_id, "in"))):
+            return jsonify({"status": "error", "message": "Original text is gone; please upload it again."}), 400
+        if _active_count() >= MAX_ACTIVE_JOBS:
+            return jsonify({"status": "error", "message": "Too many active jobs."}), 429
+        if not os.path.isfile(_text_path(job_id, "hi")):
+            job.update(done_chunks=0, tmp_bytes=0)
+        _new_controls(job_id)
+        job.update(status="queued", message="Queued (retry)\u2026", updated_at=time.time())
+    _save_state()
+    JOB_EXECUTOR.submit(_run_job, job_id)
+    return jsonify({"status": "ok", "job_status": "queued"})
+
+
+@app.route("/jobs/<job_id>/delete", methods=["POST"])
+def delete_job(job_id):
+    """Stop (if running/paused) and remove a job together with all of its files."""
+    with JOBS_LOCK:
+        if job_id not in JOBS:
+            return jsonify({"status": "error", "message": "Job not found."}), 404
+    _drop_job(job_id)
+    return jsonify({"status": "deleted", "job_id": job_id})
+
+
+def _send_audio(job_id: str, attachment: bool):
+    with JOBS_LOCK:
+        job = dict(JOBS[job_id]) if job_id in JOBS else None
+    if not job or job["status"] != "done":
+        return jsonify({"status": "error", "message": "File not found."}), 404
+    if not os.path.isfile(_audio_path(job)):
+        _drop_job(job_id)
+        return jsonify({"status": "error", "message": "File no longer available."}), 404
+    return send_from_directory(
+        AUDIO_DIR, job["file"], mimetype="audio/mpeg", as_attachment=attachment,
+        download_name=job["filename"], conditional=True, max_age=0,
+    )
+
+
+@app.route("/audio/<job_id>")
+def stream_audio(job_id):
+    return _send_audio(job_id, attachment=False)
+
+
+@app.route("/download/<job_id>")
+def download_audio(job_id):
+    return _send_audio(job_id, attachment=True)
 
 
 @app.route("/delete-all", methods=["POST"])
-def delete_all_audio():
-    """Delete every stored audio file."""
-    deleted = 0
-    try:
-        for name in os.listdir(AUDIO_DIR):
-            if not (name.startswith("novel_") and name.endswith(".mp3")):
-                continue
-            try:
-                os.remove(os.path.join(AUDIO_DIR, name))
-                deleted += 1
-            except OSError:
-                pass
-        return jsonify({"status": "ok", "deleted": deleted})
-    except Exception as e:
-        return jsonify({"status": "error", "message": str(e)}), 500
+def delete_all():
+    """
+    Delete all jobs and stored audio files. If any job is still running or paused and
+    `force` is not true, returns 409 so the UI can ask whether to stop them.
+    """
+    data = request.get_json(force=True, silent=True) or {}
+    force = bool(data.get("force", False))
+    with JOBS_LOCK:
+        all_ids = list(JOBS.keys())
+        active = [jid for jid in all_ids if JOBS[jid].get("status") in ACTIVE_STATUSES]
+        if active and not force:
+            return jsonify({
+                "status": "confirm_needed",
+                "active_count": len(active),
+                "message": f"{len(active)} job(s) are still running or paused.",
+            }), 409
+        for jid in all_ids:
+            JOBS.pop(jid, None)
+            ctrl = JOB_CONTROLS.pop(jid, None)
+            if ctrl:
+                ctrl["cancel"].set()
+                ctrl["pause"].set()
+    deleted_files = 0
+    for jid in all_ids:
+        if os.path.isfile(os.path.join(AUDIO_DIR, f"{jid}.mp3")):
+            deleted_files += 1
+        _remove_job_files(jid)
+    _save_state()
+    return jsonify({"status": "ok", "deleted": deleted_files, "cleared_jobs": len(all_ids)})
+
+
+@app.route("/ping", methods=["GET", "HEAD"])
+def ping():
+    return jsonify({"status": "ok", "message": "pong", "timestamp": int(time.time())})
+
 
 @app.route("/health", methods=["GET", "HEAD"])
-@app.route("/ping", methods=["GET", "HEAD"])
 def health():
-    """Lightweight keep-alive probe for external cron jobs and monitors."""
-    if request.method == "HEAD":
-        return "", 200
-    return jsonify({"status": "ok", "service": "up"}), 200
+    return jsonify({
+        "status": "healthy",
+        "timestamp": int(time.time()),
+        "auth_required": bool(_proxy_admin_token()),
+        "proxy": proxy_manager.get_status(),
+    })
+
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    debug = os.environ.get("FLASK_DEBUG") == "1"
+    app.run(
+        host="127.0.0.1" if debug else "0.0.0.0",
+        port=_env_int("PORT", 5000),
+        debug=debug,
+        use_reloader=False,
+        threaded=True,
+    )
