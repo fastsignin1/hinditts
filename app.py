@@ -65,8 +65,8 @@ def _env_float(name: str, default: float) -> float:
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024  # 10 MB per request
-# Raise Werkzeug 3.1's 500 kB form field limit so 150k non-ASCII chars paste cleanly
-app.config["MAX_FORM_MEMORY_SIZE"] = 4 * 1024 * 1024
+# Raise Werkzeug 3.1's 500 kB form field limit so large non-ASCII text pastes cleanly
+app.config["MAX_FORM_MEMORY_SIZE"] = 8 * 1024 * 1024
 
 BASE_DIR = os.path.abspath(os.path.dirname(__file__))
 DATA_DIR = os.environ.get("DATA_DIR") or os.path.join(BASE_DIR, "data")
@@ -77,7 +77,7 @@ for _d in (AUDIO_DIR, TEXT_DIR):
     os.makedirs(_d, exist_ok=True)
 
 # ── Tuning knobs ─────────────────────────────────────────────────────────────
-MAX_INPUT_CHARS = 150_000
+MAX_INPUT_CHARS = 1_000_000
 MAX_FILES_PER_UPLOAD = 25
 MAX_TRANSLATE_CHARS = 2000
 MAX_TTS_CHARS = 180
