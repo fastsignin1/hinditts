@@ -370,6 +370,7 @@ class ProxyManager:
             "fallback_direct": self.fallback_direct,
             "webshare_accounts": self.webshare_accounts,
             "env_proxies_count": len(self._env_proxies),
+            "env_proxies_masked": [mask(p) for p in self._env_proxies],
         }
 
     def get_status(self) -> Dict[str, Any]:

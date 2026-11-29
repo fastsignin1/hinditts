@@ -687,6 +687,7 @@
 
     <div class="px-sec">
       <h4>Webshare accounts <span style="font-weight:400;color:var(--muted)">&mdash; add rotating or static Webshare URLs</span></h4>
+      <div id="pxEnvList" style="display:none; font-family:monospace; font-size:.76rem; background:var(--inp); border:1px solid var(--border); border-radius:8px; padding:8px 10px; margin-bottom:10px; color:#6ee7b7;"></div>
       <div id="pxAccounts"></div>
       <button class="px-btn" onclick="addAccount()">+ Add Webshare account</button>
       <p class="hint" style="margin-top:8px">One proxy per line: <code>http://user:pass@host:port</code>, <code>user:pass@host:port</code>, or Webshare's <code>host:port:user:pass</code>.</p>
@@ -1256,6 +1257,7 @@ function openProxy() {
     $('pxMode').value = c.mode || 'round_robin';
     $('pxFallback').checked = !!c.fallback_direct;
     $('pxFree').checked = !!c.use_free_proxy;
+    renderEnvProxyList(c.env_proxies_masked || []);
     $('pxAccounts').innerHTML = '';
     (c.webshare_accounts || []).forEach(function(a) { addAccount(a); });
 
@@ -1308,6 +1310,19 @@ function pxPayload() {
     use_free_proxy: $('pxFree').checked,
     webshare_accounts: accts
   };
+}
+
+function renderEnvProxyList(list) {
+  var box = $('pxEnvList');
+  if (!box) return;
+  if (!list || !list.length) {
+    box.style.display = 'none';
+    box.textContent = '';
+    return;
+  }
+  box.style.display = 'block';
+  box.innerHTML = '<div style="color:var(--muted); margin-bottom:4px;">From PROXY_URLS env (' + list.length + ', masked &amp; read-only):</div>' +
+    list.map(function(p) { return '<div>' + esc(p) + '</div>'; }).join('');
 }
 
 function renderFreeProxyList(list) {
