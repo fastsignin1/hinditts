@@ -16,7 +16,7 @@ import random
 import re
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import requests as std_requests
 
@@ -43,6 +43,8 @@ CONFIG_FILE = os.path.join(BASE_DIR, "proxies_config.json")
 SCHEMES = ("http://", "https://", "socks5://", "socks5h://")
 VALID_MODES = ("round_robin", "failover", "random", "direct")
 VALID_HTTP_CLIENTS = ("requests", "curl_cffi")
+ACCOUNT_FAIL_THRESHOLD = 3
+ACCOUNT_COOLDOWN_SEC = 30
 
 # No credentials in source code: add accounts in the web UI or via PROXY_URLS env var.
 DEFAULT_WEBSHARE_ACCOUNTS: List[Dict[str, Any]] = []
@@ -100,6 +102,19 @@ def mask(proxy: Optional[str]) -> str:
     return re.sub(r"//[^@/]+@", "//***@", proxy)
 
 
+def _env_account_key(proxy_url: str) -> str:
+    """Group env proxies sharing the same Webshare account username (e.g. id-rotate / id-1..id-10)."""
+    m = re.match(r"^[a-z0-9]+://([^:@/]+)(?::[^@/]*)?@([^:/]+)", proxy_url, re.I)
+    if m:
+        user = m.group(1)
+        if "-" in user:
+            base, suffix = user.rsplit("-", 1)
+            if suffix.lower() == "rotate" or suffix.isdigit():
+                return f"env:{base}"
+        return f"env:{user}"
+    return f"env:{proxy_url}"
+
+
 class ProxyManager:
     _instance = None
     _singleton_lock = threading.Lock()
@@ -116,6 +131,8 @@ class ProxyManager:
         self._index = 0
         self._config_mtime: Optional[float] = None
         self._cooldowns: Dict[str, float] = {}
+        self._account_cooldowns: Dict[str, float] = {}
+        self._account_streaks: Dict[str, int] = {}
         self._stats: Dict[str, Dict[str, int]] = {}
         self._free_proxy_pool: List[str] = []
         self._env_proxies: List[str] = []
@@ -216,6 +233,8 @@ class ProxyManager:
                         accts.append({"name": name, "proxies": plist})
                 self.webshare_accounts = accts
             self._index = 0
+            self._account_cooldowns.clear()
+            self._account_streaks.clear()
             self.save_config()
 
     # ── free-proxy fallback scraper ──────────────────────────────
@@ -237,43 +256,75 @@ class ProxyManager:
         return None
 
     # ── pool & selection ─────────────────────────────────────────
-    def configured_proxies(self) -> List[str]:
+    def _proxy_accounts(self) -> Tuple[List[str], Dict[str, str]]:
+        """Ordered configured proxies (account by account) and proxy -> account key."""
         self._maybe_reload()
-        seen, out = set(), []
-        sources: List[str] = list(self._env_proxies)
-        for a in self.webshare_accounts:
-            sources.extend(a.get("proxies", []))
-        for p in sources:
+        seen: set = set()
+        out: List[str] = []
+        acct_map: Dict[str, str] = {}
+        for p in self._env_proxies:
             if p not in seen:
                 seen.add(p)
                 out.append(p)
-        return out
+                acct_map[p] = _env_account_key(p)
+        for i, a in enumerate(self.webshare_accounts):
+            key = f"acct:{i}"
+            for p in a.get("proxies", []):
+                if p not in seen:
+                    seen.add(p)
+                    out.append(p)
+                    acct_map[p] = key
+        return out, acct_map
+
+    def configured_proxies(self) -> List[str]:
+        proxies, _ = self._proxy_accounts()
+        return proxies
+
+    def _active_pool_with_accounts(self) -> Tuple[List[str], Dict[str, str]]:
+        pool, acct_map = self._proxy_accounts()
+        if self.use_free_proxy:
+            for p in self._free_proxy_pool:
+                if p not in acct_map:
+                    pool.append(p)
+                    acct_map[p] = "free_proxy"
+        now = time.time()
+        ok = [
+            p for p in pool
+            if self._cooldowns.get(p, 0) <= now
+            and self._account_cooldowns.get(acct_map.get(p, ""), 0) <= now
+        ]
+        if ok:
+            return ok, acct_map
+        rotating = [p for p in pool if is_rotating_proxy(p)]
+        if rotating:
+            return rotating, acct_map
+        if pool:
+            return sorted(pool, key=lambda p: self._cooldowns.get(p, 0)), acct_map
+        return [], acct_map
 
     def active_pool(self) -> List[str]:
-        pool = self.configured_proxies()
-        if self.use_free_proxy:
-            pool += [p for p in self._free_proxy_pool if p not in pool]
-        now = time.time()
-        ok = [p for p in pool if self._cooldowns.get(p, 0) <= now]
-        if ok:
-            return ok
-        rotating = [p for p in pool if is_rotating_proxy(p)]
-        return rotating
+        pool, _ = self._active_pool_with_accounts()
+        return pool
 
     def is_active(self) -> bool:
         self._maybe_reload()
         return self.enabled and self.mode != "direct"
 
     def get_proxy_url(self, exclude: Optional[set] = None) -> Optional[str]:
-        """Next proxy to use, or None for a direct connection."""
+        """Next proxy to use (jumps to a healthy account first on retries), or None for direct."""
         if not self.is_active():
             return None
 
-        active = self.active_pool()
-        pool = [p for p in active if not exclude or p not in exclude]
-
-        if not pool and exclude:
-            pool = [p for p in active if is_rotating_proxy(p)]
+        active, acct_map = self._active_pool_with_accounts()
+        if exclude:
+            failed_accts = {acct_map[p] for p in exclude if p in acct_map}
+            pool = [p for p in active if p not in exclude and acct_map.get(p) not in failed_accts]
+            if not pool:
+                pool = [p for p in active if p not in exclude]
+            if not pool:
+                pool = [p for p in active if is_rotating_proxy(p)]
+        else:
+            pool = list(active)
 
         if not pool and self.use_free_proxy:
             fp = self.scrape_free_proxy()
@@ -299,9 +350,19 @@ class ProxyManager:
     def report_failure(self, proxy_url: Optional[str], cooldown: int = 60):
         if not proxy_url:
             return
+        _, acct_map = self._proxy_accounts()
+        acct = acct_map.get(proxy_url)
         with self._lock:
+            now = time.time()
             effective_cd = min(cooldown, 10) if is_rotating_proxy(proxy_url) else cooldown
-            self._cooldowns[proxy_url] = time.time() + effective_cd
+            self._cooldowns[proxy_url] = now + effective_cd
+            if acct:
+                streak = self._account_streaks.get(acct, 0) + 1
+                if streak >= ACCOUNT_FAIL_THRESHOLD:
+                    self._account_cooldowns[acct] = now + ACCOUNT_COOLDOWN_SEC
+                    self._account_streaks[acct] = 0
+                else:
+                    self._account_streaks[acct] = streak
             s = self._stats.setdefault(proxy_url, {"ok": 0, "fail": 0})
             s["fail"] += 1
             if self.mode == "failover":
@@ -310,8 +371,13 @@ class ProxyManager:
     def report_success(self, proxy_url: Optional[str]):
         if not proxy_url:
             return
+        _, acct_map = self._proxy_accounts()
+        acct = acct_map.get(proxy_url)
         with self._lock:
             self._cooldowns.pop(proxy_url, None)
+            if acct:
+                self._account_streaks[acct] = 0
+                self._account_cooldowns.pop(acct, None)
             s = self._stats.setdefault(proxy_url, {"ok": 0, "fail": 0})
             s["ok"] += 1
 
@@ -389,6 +455,7 @@ class ProxyManager:
             "free_proxies": list(self._free_proxy_pool),
             "active_pool": len(self.active_pool()) if self.is_active() else 0,
             "cooling_down": sum(1 for e in self._cooldowns.values() if e > now),
+            "accounts_cooling_down": sum(1 for e in self._account_cooldowns.values() if e > now),
             "has_free_proxy_lib": HAS_FREE_PROXY,
             "free_proxy_error": FREE_PROXY_IMPORT_ERROR,
             "last_scrape_error": self.last_scrape_error,

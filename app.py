@@ -77,7 +77,7 @@ for _d in (AUDIO_DIR, TEXT_DIR):
     os.makedirs(_d, exist_ok=True)
 
 # ── Tuning knobs ─────────────────────────────────────────────────────────────
-MAX_INPUT_CHARS = 1_000_000
+MAX_INPUT_CHARS = _env_int("MAX_INPUT_CHARS", 1_000_000)
 MAX_FILES_PER_UPLOAD = 25
 MAX_TRANSLATE_CHARS = 2000
 MAX_TTS_CHARS = 180
@@ -85,7 +85,7 @@ REQUEST_DELAY_TTS = 0.20
 REQUEST_DELAY_TRANS = 0.30
 GLOBAL_MIN_INTERVAL = _env_float("GLOBAL_MIN_INTERVAL", 0.10)  # global spacing across concurrent jobs
 MAX_RETRIES = 4
-PROXY_ATTEMPTS = 6
+PROXY_ATTEMPTS = _env_int("PROXY_ATTEMPTS", 10)
 BACKOFF_BASE = 1.5
 BACKOFF_MAX = 20
 JOB_TTL_SECONDS = _env_int("JOB_TTL_HOURS", 24) * 3600
@@ -559,19 +559,20 @@ def _do_http(method: str, url: str, proxy: str | None, **kw):
 
 
 def _request(method: str, url: str, validator=None, job_id: str | None = None, **kw):
-    """HTTP call with proxy rotation, health reporting, global pacing and backoff."""
+    """HTTP call with account-aware proxy rotation, health reporting, global pacing and backoff."""
     tried: set = set()
     last_err = "unknown error"
+    last_proxy_err = None
     proxied = proxy_manager.is_active()
     attempts = PROXY_ATTEMPTS if proxied else MAX_RETRIES
 
     for i in range(attempts):
         _check_job_control(job_id)
         proxy = proxy_manager.get_proxy_url(exclude=tried)
-        if proxied and proxy is None and not proxy_manager.fallback_direct:
-            raise UpstreamError(f"No usable proxy available (last error: {last_err})")
-        if proxied and proxy is not None and i == attempts - 1 and proxy_manager.fallback_direct:
-            proxy = None
+        if proxied and proxy is None:
+            if not proxy_manager.fallback_direct:
+                raise UpstreamError(f"No usable proxy available (last error: {last_err})")
+            break
 
         label = mask(proxy)
         retry_after = 0.0
@@ -597,12 +598,31 @@ def _request(method: str, url: str, validator=None, job_id: str | None = None, *
 
         log.warning("attempt %d/%d failed: %s", i + 1, attempts, last_err)
         if proxy:
+            last_proxy_err = last_err
             tried.add(proxy)
             proxy_manager.report_failure(proxy)
         if i < attempts - 1:
             base = 0.6 if proxy else BACKOFF_BASE
             delay = min(max(retry_after, base * (2 ** min(i, 4))), BACKOFF_MAX) * random.uniform(0.8, 1.2)
             _sleep_ctl(delay, job_id)
+
+    if proxied and proxy_manager.fallback_direct:
+        _check_job_control(job_id)
+        _pace()
+        try:
+            r = _do_http(method, url, None, **kw)
+            if r.status_code == 200 and (validator is None or validator(r)):
+                return r
+            direct_err = "Invalid/blocked response via direct" if r.status_code == 200 else f"HTTP {r.status_code} via direct"
+        except JobCancelledError:
+            raise
+        except Exception as e:
+            direct_err = f"{type(e).__name__} via direct: {str(e)[:120]}"
+        log.warning("direct fallback failed: %s", direct_err)
+        if last_proxy_err:
+            raise UpstreamError(f"{last_proxy_err} (direct fallback: {direct_err})")
+        raise UpstreamError(direct_err)
+
     raise UpstreamError(last_err)
 
 
