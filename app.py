@@ -45,6 +45,17 @@ try:
 except Exception:
     _cn_from_bytes = None
 
+try:
+    import asyncio
+    import edge_tts
+    HAS_EDGE_TTS = True
+    EDGE_TTS_IMPORT_ERROR = None
+except Exception as exc:
+    asyncio = None
+    edge_tts = None
+    HAS_EDGE_TTS = False
+    EDGE_TTS_IMPORT_ERROR = f"{type(exc).__name__}: {exc}"
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("hindi-audio")
 
@@ -81,6 +92,13 @@ MAX_INPUT_CHARS = _env_int("MAX_INPUT_CHARS", 1_000_000)
 MAX_FILES_PER_UPLOAD = 25
 MAX_TRANSLATE_CHARS = 2000
 MAX_TTS_CHARS = 180
+MAX_EDGE_TTS_CHARS = 1200  # ~3,600 UTF-8 bytes in Hindi, safely under edge-tts's 4,096-byte internal split
+EDGE_VOICES = {
+    "madhur": "hi-IN-MadhurNeural",
+    "swara": "hi-IN-SwaraNeural",
+}
+DEFAULT_EDGE_VOICE = "madhur"
+VALID_TTS_ENGINES = ("edge_first", "google")
 REQUEST_DELAY_TTS = 0.20
 REQUEST_DELAY_TRANS = 0.30
 GLOBAL_MIN_INTERVAL = _env_float("GLOBAL_MIN_INTERVAL", 0.10)  # global spacing across concurrent jobs
@@ -721,35 +739,142 @@ def _fetch_tts_chunk(chunk: str, job_id: str | None = None) -> bytes:
     return _request("GET", url, validator=_is_valid_tts, job_id=job_id).content
 
 
-def synthesize_chunks(chunks: list[str], tmp_path: str, job_id: str, start: int, start_bytes: int) -> None:
+async def _edge_synth_once(chunk: str, voice_id: str, proxy_url: str | None) -> bytes:
+    kwargs: dict = {"connect_timeout": 10, "receive_timeout": 35, "max_retries": 0}
+    if proxy_url:
+        kwargs["proxy"] = proxy_url
+    comm = edge_tts.Communicate(chunk, voice_id, **kwargs)
+    buf = bytearray()
+    async for msg in comm.stream():
+        if msg.get("type") == "audio":
+            buf.extend(msg["data"])
+    data = bytes(buf)
+    if len(data) <= 50:
+        raise UpstreamError("Edge TTS returned empty audio")
+    return data
+
+
+def _fetch_edge_tts_chunk(chunk: str, voice_id: str, job_id: str | None = None) -> bytes:
+    if not HAS_EDGE_TTS or edge_tts is None or asyncio is None:
+        raise UpstreamError(EDGE_TTS_IMPORT_ERROR or "edge-tts is not installed")
+    candidates: list[str | None] = []
+    if proxy_manager.is_active():
+        tried: set[str] = set()
+        for _ in range(3):
+            p = proxy_manager.get_proxy_url(exclude=tried)
+            if p and p not in tried:
+                tried.add(p)
+                candidates.append(p)
+        if proxy_manager.fallback_direct or not candidates:
+            candidates.append(None)
+    else:
+        candidates.append(None)
+
+    last_err = "unknown error"
+    for p in candidates:
+        _check_job_control(job_id)
+        _pace()
+        label = mask(p)
+        try:
+            data = asyncio.run(asyncio.wait_for(_edge_synth_once(chunk, voice_id, p), timeout=45))
+            if p:
+                proxy_manager.report_success(p)
+            return data
+        except JobCancelledError:
+            raise
+        except Exception as exc:
+            # Do not penalize proxy cooldowns on Microsoft Edge failures so Google fallback stays full strength.
+            last_err = f"{type(exc).__name__} via {label}: {str(exc)[:140]}"
+            log.warning("Edge TTS attempt failed (%s)", last_err)
+    raise UpstreamError(last_err)
+
+
+def _fetch_google_tts_block(block: str, job_id: str | None = None) -> bytes:
+    """Synthesize a block via Google TTS (splitting >180-char Edge blocks into <=180-char chunks)."""
+    subchunks = [c for c in split_for_tts(block, MAX_TTS_CHARS) if _speakable(c)]
+    if not subchunks:
+        return b""
+    out = bytearray()
+    for idx, sub in enumerate(subchunks):
+        _check_job_control(job_id)
+        out.extend(_fetch_tts_chunk(sub, job_id=job_id))
+        if idx < len(subchunks) - 1:
+            _sleep_ctl(REQUEST_DELAY_TTS, job_id)
+    return bytes(out)
+
+
+def synthesize_chunks(
+    chunks: list[str],
+    tmp_path: str,
+    job_id: str,
+    start: int,
+    start_bytes: int,
+    use_edge: bool = False,
+    voice_key: str = DEFAULT_EDGE_VOICE,
+) -> None:
     """Append audio for chunks[start:] to tmp_path. Progress is checkpointed so Retry can resume."""
     total = len(chunks)
+    voice_id = EDGE_VOICES.get(voice_key, EDGE_VOICES[DEFAULT_EDGE_VOICE])
+    voice_label = voice_key.capitalize()
+    edge_consec_fail = 0
+
     with open(tmp_path, "r+b" if start > 0 else "wb") as f:
         if start > 0:
             f.truncate(start_bytes)
             f.seek(start_bytes)
         for n in range(start, total):
             _check_job_control(job_id)
+            try_edge = use_edge and edge_consec_fail < 2
+            engine_label = f"Edge ({voice_label})" if try_edge else "Hindi audio"
             _set_job(
                 job_id,
                 status="synthesizing",
                 done_chunks=n,
                 total_chunks=total,
-                message=f"Synthesising Hindi audio ({n}/{total} chunks)\u2026",
+                message=f"Synthesising {engine_label} ({n}/{total})\u2026",
             )
-            try:
-                data = _fetch_tts_chunk(chunks[n], job_id=job_id)
-            except JobCancelledError:
-                raise
-            except Exception as e:
-                raise UpstreamError(f"Audio failed on chunk {n + 1}/{total}: {e}") from e
+            data = b""
+            if try_edge:
+                try:
+                    data = _fetch_edge_tts_chunk(chunks[n], voice_id, job_id=job_id)
+                    edge_consec_fail = 0
+                except JobCancelledError:
+                    raise
+                except Exception as exc:
+                    edge_consec_fail += 1
+                    log.warning(
+                        "Edge TTS failed on block %d/%d (%s); falling back to Google TTS",
+                        n + 1, total, exc,
+                    )
+                    _set_job(
+                        job_id,
+                        message=f"Edge failed, Google TTS fallback ({n}/{total})\u2026",
+                    )
+                    try:
+                        data = _fetch_google_tts_block(chunks[n], job_id=job_id)
+                    except JobCancelledError:
+                        raise
+                    except Exception as ge:
+                        raise UpstreamError(f"Audio failed on chunk {n + 1}/{total}: {ge}") from ge
+            else:
+                try:
+                    data = (
+                        _fetch_google_tts_block(chunks[n], job_id=job_id)
+                        if use_edge
+                        else _fetch_tts_chunk(chunks[n], job_id=job_id)
+                    )
+                except JobCancelledError:
+                    raise
+                except Exception as e:
+                    raise UpstreamError(f"Audio failed on chunk {n + 1}/{total}: {e}") from e
+
             f.write(data)
             f.flush()
             _set_job(
                 job_id,
                 done_chunks=n + 1,
                 tmp_bytes=f.tell(),
-                message=f"Synthesising Hindi audio ({n + 1}/{total} chunks)\u2026",
+                message=f"Synthesising {engine_label} ({n + 1}/{total})\u2026",
             )
             _sleep_ctl(REQUEST_DELAY_TTS, job_id)
 
@@ -764,6 +889,8 @@ def _run_job(job_id: str) -> None:
             if not job:
                 raise JobCancelledError()
             mode = job["mode"]
+            tts_engine = job.get("tts_engine", "edge_first")
+            tts_voice = job.get("tts_voice", DEFAULT_EDGE_VOICE)
             tmp_path = _audio_path(job, tmp=True)
             final_path = _audio_path(job)
 
@@ -781,7 +908,9 @@ def _run_job(job_id: str) -> None:
             hindi_text = translate_text(input_text, job_id) if needs_translation else input_text
             _write_text(job_id, "hi", hindi_text)
 
-        chunks = [c for c in split_for_tts(hindi_text) if _speakable(c)]
+        use_edge = (tts_engine == "edge_first") and HAS_EDGE_TTS
+        max_chunk = MAX_EDGE_TTS_CHARS if use_edge else MAX_TTS_CHARS
+        chunks = [c for c in split_for_tts(hindi_text, max_chars=max_chunk) if _speakable(c)]
         if not chunks:
             raise ValueError("Nothing to speak: the text has no letters or digits.")
 
@@ -801,7 +930,7 @@ def _run_job(job_id: str) -> None:
                 start, start_bytes = 0, 0
             job.update(done_chunks=start, tmp_bytes=start_bytes, total_chunks=len(chunks))
 
-        synthesize_chunks(chunks, tmp_path, job_id, start, start_bytes)
+        synthesize_chunks(chunks, tmp_path, job_id, start, start_bytes, use_edge=use_edge, voice_key=tts_voice)
 
         with JOBS_LOCK:
             job = JOBS.get(job_id)
@@ -837,7 +966,13 @@ def _active_count() -> int:
     return sum(1 for j in JOBS.values() if j.get("status") in ACTIVE_STATUSES)
 
 
-def _enqueue_job(input_text: str, mode: str, custom_name: str) -> dict:
+def _enqueue_job(
+    input_text: str,
+    mode: str,
+    custom_name: str,
+    tts_engine: str = "edge_first",
+    tts_voice: str = DEFAULT_EDGE_VOICE,
+) -> dict:
     job_id = uuid.uuid4().hex[:16]
     _write_text(job_id, "in", input_text)
     now = time.time()
@@ -853,6 +988,8 @@ def _enqueue_job(input_text: str, mode: str, custom_name: str) -> dict:
             "filename": filename,
             "file": f"{job_id}.mp3",
             "mode": mode,
+            "tts_engine": tts_engine,
+            "tts_voice": tts_voice,
             "status": "queued",
             "message": "Queued\u2026",
             "done_parts": 0,
@@ -1035,11 +1172,36 @@ def _read_mode(value) -> str:
     return value if value in VALID_MODES else "auto"
 
 
+def _read_tts_options(data) -> tuple[str, str]:
+    raw_eng = str(data.get("tts_engine") or "").strip().lower()
+    raw_use = data.get("use_edge")
+    if raw_eng in ("google", "off", "false", "0"):
+        engine = "google"
+    elif isinstance(raw_use, bool):
+        engine = "edge_first" if raw_use else "google"
+    elif str(raw_use or "").strip().lower() in ("false", "0", "off", "no"):
+        engine = "google"
+    else:
+        engine = "edge_first"
+
+    raw_voice = str(data.get("tts_voice") or "").strip().lower()
+    if raw_voice in EDGE_VOICES:
+        voice = raw_voice
+    elif "swara" in raw_voice:
+        voice = "swara"
+    elif "madhur" in raw_voice:
+        voice = "madhur"
+    else:
+        voice = DEFAULT_EDGE_VOICE
+    return engine, voice
+
+
 @app.route("/process", methods=["POST"])
 def process():
     data = (request.get_json(force=True, silent=True) or {}) if request.is_json else request.form.to_dict()
     input_text = (data.get("text") or "").replace("\r\n", "\n").strip()
     mode = _read_mode(data.get("mode"))
+    tts_engine, tts_voice = _read_tts_options(data)
     custom_name = (data.get("filename") or "").strip()
 
     if not input_text:
@@ -1050,7 +1212,7 @@ def process():
             "message": f"Text too long ({len(input_text):,} chars). Maximum is {MAX_INPUT_CHARS:,} chars per run.",
         }), 400
     try:
-        info = _enqueue_job(input_text, mode, custom_name)
+        info = _enqueue_job(input_text, mode, custom_name, tts_engine=tts_engine, tts_voice=tts_voice)
     except QueueFullError as e:
         return jsonify({"status": "error", "message": str(e)}), 429
     return jsonify({"status": "processing", **info}), 202
@@ -1070,6 +1232,7 @@ def process_files():
         }), 400
 
     mode = _read_mode(request.form.get("mode"))
+    tts_engine, tts_voice = _read_tts_options(request.form)
     override_name = (request.form.get("filename") or "").strip()
 
     queued, errors = [], []
@@ -1092,7 +1255,7 @@ def process_files():
 
         name = override_name if (len(files) == 1 and override_name) else base_name
         try:
-            queued.append(_enqueue_job(text, mode, name))
+            queued.append(_enqueue_job(text, mode, name, tts_engine=tts_engine, tts_voice=tts_voice))
         except QueueFullError as e:
             errors.append(f"{base_name}: {e}")
             break
@@ -1295,6 +1458,7 @@ def health():
         "status": "healthy",
         "timestamp": int(time.time()),
         "auth_required": bool(_proxy_admin_token()),
+        "has_edge_tts": HAS_EDGE_TTS,
         "proxy": proxy_manager.get_status(),
     })
 

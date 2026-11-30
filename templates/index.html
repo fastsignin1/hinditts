@@ -572,6 +572,18 @@
       <input type="text" id="fileNameInput" class="text-inp" maxlength="80" placeholder="Optional (or auto from .txt name)">
     </div>
 
+    <div class="row">
+      <label for="edgeToggle">Edge TTS:</label>
+      <label style="display:inline-flex; align-items:center; gap:7px; font-weight:500; color:var(--text); cursor:pointer;">
+        <input type="checkbox" id="edgeToggle" checked style="width:16px; height:16px; accent-color:var(--primary); cursor:pointer;">
+        <span>Use Edge Neural first <span style="color:var(--muted); font-size:.78rem;">(falls back to Google TTS on error)</span></span>
+      </label>
+      <select id="voiceSelect" style="max-width:210px;" aria-label="Edge Hindi voice">
+        <option value="madhur" selected>Madhur (Male &middot; Hindi)</option>
+        <option value="swara">Swara (Female &middot; Hindi)</option>
+      </select>
+    </div>
+
     <div class="upload-bar">
       <input type="file" id="txtFilesInput" accept=".txt,text/plain" multiple hidden>
       <button type="button" class="btn-upload" onclick="document.getElementById('txtFilesInput').click()">
@@ -1125,9 +1137,34 @@ function startUi(label, msg) {
   document.getElementById('progressMsg').textContent = msg;
 }
 
+function syncTtsControls() {
+  var edgeOn = document.getElementById('edgeToggle').checked;
+  document.getElementById('voiceSelect').style.display = edgeOn ? '' : 'none';
+}
+(function initTtsControls() {
+  var edgeEl = document.getElementById('edgeToggle');
+  var voiceEl = document.getElementById('voiceSelect');
+  try {
+    var savedEdge = localStorage.getItem('ttsEdge');
+    if (savedEdge !== null) edgeEl.checked = savedEdge !== '0';
+    var savedVoice = localStorage.getItem('ttsVoice');
+    if (savedVoice === 'madhur' || savedVoice === 'swara') voiceEl.value = savedVoice;
+  } catch (e) {}
+  edgeEl.addEventListener('change', function() {
+    try { localStorage.setItem('ttsEdge', edgeEl.checked ? '1' : '0'); } catch (e) {}
+    syncTtsControls();
+  });
+  voiceEl.addEventListener('change', function() {
+    try { localStorage.setItem('ttsVoice', voiceEl.value); } catch (e) {}
+  });
+  syncTtsControls();
+})();
+
 function generate() {
   if (document.getElementById('genBtn').disabled) return;
   var mode = document.getElementById('modeSelect').value;
+  var ttsEngine = document.getElementById('edgeToggle').checked ? 'edge_first' : 'google';
+  var ttsVoice = document.getElementById('voiceSelect').value || 'madhur';
   var customName = document.getElementById('fileNameInput').value.trim();
   var pasted = document.getElementById('inputText').value.trim();
 
@@ -1137,6 +1174,8 @@ function generate() {
     var fdFiles = new FormData();
     selectedTxtFiles.forEach(function(f) { fdFiles.append('files', f); });
     fdFiles.append('mode', mode);
+    fdFiles.append('tts_engine', ttsEngine);
+    fdFiles.append('tts_voice', ttsVoice);
     if (!hadMulti && customName) fdFiles.append('filename', customName);
 
     api('/process-files', { method: 'POST', body: fdFiles }).then(function(res) {
@@ -1162,7 +1201,7 @@ function generate() {
 
   if (!pasted) { showErr('Please paste some text or upload .txt file(s) first.'); return; }
   startUi('Generating\u2026', mode === 'hi_direct' ? 'Starting synthesis\u2026' : 'Starting translation\u2026');
-  api('/process', { method: 'POST', json: { text: pasted, mode: mode, filename: customName } }).then(function(res) {
+  api('/process', { method: 'POST', json: { text: pasted, mode: mode, filename: customName, tts_engine: ttsEngine, tts_voice: ttsVoice } }).then(function(res) {
     var data = res.data;
     if (!data) throw new Error('Server error (' + res.status + '). Please try again.');
     if (data.status === 'processing' && data.job_id) { watchJob(data.job_id); return; }
