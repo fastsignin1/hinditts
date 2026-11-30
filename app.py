@@ -298,6 +298,7 @@ def _janitor_loop() -> None:
                 _expire_jobs()
             if ticks % 60 == 0:
                 _sweep_orphans()
+            proxy_manager.maybe_refresh_quotas_bg()
         except Exception:
             log.warning("janitor error:\n%s", traceback.format_exc())
 
@@ -317,6 +318,7 @@ def _ensure_started() -> None:
         _load_state()
         _sweep_orphans()
         threading.Thread(target=_janitor_loop, daemon=True, name="janitor").start()
+        proxy_manager.maybe_refresh_quotas_bg(interval_sec=0)
         _STARTED = True
 
 
@@ -1062,7 +1064,9 @@ def api_proxy_get():
 def api_proxy_save():
     data = request.get_json(force=True, silent=True) or {}
     try:
-        proxy_manager.update_config(data)
+        proxy_manager.update_config(data, bg_refresh=False)
+        proxy_manager.resolve_missing_accounts()
+        proxy_manager.maybe_refresh_quotas_bg(interval_sec=0)
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
     return jsonify({
@@ -1095,7 +1099,7 @@ def api_proxy_test():
 
     source = (data.get("source") or "all").strip().lower()
     if source == "webshare":
-        pool = proxy_manager.configured_proxies()[:5]
+        pool = proxy_manager.configured_proxies()[:25]
         if not pool:
             return jsonify({"status": "error", "message": "No Webshare proxies configured. Add one first."}), 400
     elif source == "free_proxy":
@@ -1109,16 +1113,19 @@ def api_proxy_test():
             err = proxy_manager.last_scrape_error or "Could not scrape any working free proxies right now."
             return jsonify({"status": "error", "message": err}), 400
     else:
-        pool = proxy_manager.active_pool()[:5] if proxy_manager.is_active() else proxy_manager.configured_proxies()[:5]
+        pool = proxy_manager.active_pool()[:10] if proxy_manager.is_active() else proxy_manager.configured_proxies()[:10]
         if not pool:
-            pool = proxy_manager.configured_proxies()[:5]
+            pool = proxy_manager.configured_proxies()[:10]
         if not pool:
             return jsonify({"status": "error", "message": "No proxies to test. Add some first."}), 400
+
+    with ThreadPoolExecutor(max_workers=min(6, max(1, len(pool)))) as ex:
+        results = list(ex.map(proxy_manager.test_proxy, pool))
 
     return jsonify({
         "status": "ok",
         "source": source,
-        "results": [proxy_manager.test_proxy(p) for p in pool],
+        "results": results,
         "proxy_status": proxy_manager.get_status(),
     })
 
@@ -1143,6 +1150,21 @@ def api_proxy_scrape():
         "status": "ok",
         "scraped": out,
         "error": proxy_manager.last_scrape_error,
+        "proxy_status": proxy_manager.get_status(),
+    })
+
+
+@app.route("/api/proxy/quota", methods=["POST"])
+def api_proxy_quota():
+    """Save optional account changes first (if posted) and refresh Webshare bandwidth quotas."""
+    data = request.get_json(force=True, silent=True) or {}
+    if isinstance(data, dict) and "webshare_accounts" in data:
+        proxy_manager.update_config(data)
+    quotas = proxy_manager.refresh_all_quotas()
+    return jsonify({
+        "status": "ok",
+        "checked": len(quotas),
+        "config": proxy_manager.get_config(),
         "proxy_status": proxy_manager.get_status(),
     })
 
