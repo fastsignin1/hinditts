@@ -182,30 +182,45 @@
     background: rgba(239,68,68,.12); color: #fca5a5; font-size: .76rem; font-weight: 600; cursor: pointer;
   }
 
-  /* ── Generate button ────────────────────────── */
-  #genBtn {
-    width: 100%;
+  /* ── Generate buttons ───────────────────────── */
+  .gen-actions {
+    display: flex;
+    gap: 10px;
     margin-top: 16px;
+    flex-wrap: wrap;
+  }
+  #genBtn, #genTextBtn {
+    flex: 1 1 220px;
     padding: 14px;
     border: none;
-    background: linear-gradient(135deg, #4f46e5, #6366f1);
     color: #fff;
-    font-size: 1rem;
+    font-size: .96rem;
     font-weight: 600;
     border-radius: 10px;
     cursor: pointer;
     display: flex;
     justify-content: center;
     align-items: center;
-    gap: 10px;
-    box-shadow: 0 6px 20px rgba(79,70,229,.3);
+    gap: 8px;
     transition: transform .15s, box-shadow .2s, opacity .2s;
+  }
+  #genBtn {
+    background: linear-gradient(135deg, #4f46e5, #6366f1);
+    box-shadow: 0 6px 20px rgba(79,70,229,.3);
+  }
+  #genTextBtn {
+    background: linear-gradient(135deg, #059669, #10b981);
+    box-shadow: 0 6px 20px rgba(16,185,129,.22);
   }
   #genBtn:hover:not(:disabled) {
     transform: translateY(-1px);
     box-shadow: 0 8px 24px rgba(79,70,229,.45);
   }
-  #genBtn:disabled { opacity: .6; cursor: not-allowed; }
+  #genTextBtn:hover:not(:disabled) {
+    transform: translateY(-1px);
+    box-shadow: 0 8px 24px rgba(16,185,129,.38);
+  }
+  #genBtn:disabled, #genTextBtn:disabled { opacity: .6; cursor: not-allowed; }
 
   /* ── Progress bar ───────────────────────────── */
   #progress {
@@ -601,10 +616,16 @@
 
     <textarea id="inputText" placeholder="Paste your text here, or upload .txt file(s) above..."></textarea>
 
-    <button id="genBtn" onclick="generate()">
-      <span>&#128266;</span>
-      <span id="btnLabel">Generate Hindi Audio</span>
-    </button>
+    <div class="gen-actions">
+      <button id="genBtn" onclick="generate('audio')">
+        <span>&#128266;</span>
+        <span id="btnLabel">Generate Hindi Audio</span>
+      </button>
+      <button id="genTextBtn" onclick="generate('text_only')" title="Translate to Hindi and save downloadable .txt only (no audio)">
+        <span>&#128221;</span>
+        <span id="btnTextLabel">Generate Hindi Text Only</span>
+      </button>
+    </div>
 
     <div id="progress">
       <div class="spinner"></div>
@@ -621,13 +642,16 @@
         <h3 id="resultTitle">&#127911; Generated Audio</h3>
         <span id="resultMeta"></span>
       </div>
-      <div class="audio-box">
+      <div class="audio-box" id="audioBox">
         <audio id="player" controls></audio>
         <a id="dlLink" href="#">&#11015; Download MP3</a>
       </div>
       <div class="hindi-head">
         <label>Hindi Text</label>
-        <button class="btn-copy" onclick="copyText()">Copy</button>
+        <div style="display:flex; gap:8px; align-items:center;">
+          <a id="dlTextLink" class="btn-copy" href="#" style="display:none; text-decoration:none; background:rgba(16,185,129,.18); border-color:rgba(16,185,129,.45); color:#6ee7b7;">&#11015; Download .txt</a>
+          <button id="copyTextBtn" class="btn-copy" onclick="copyText()">Copy</button>
+        </div>
       </div>
       <textarea id="hindiOut" readonly dir="auto"></textarea>
     </div>
@@ -639,7 +663,7 @@
 <div id="panelOverlay" class="side-overlay" onclick="closePanel()"></div>
 <div id="panel" class="side-panel">
   <div class="panel-hdr">
-    <h2>Stored Audio Files</h2>
+    <h2>Stored Files</h2>
     <div class="panel-acts">
       <button class="btn-delall" id="btnPanelClear" onclick="deleteAll()">&#128465; Clear All</button>
       <button class="btn-close" onclick="closePanel()">&#x2715;</button>
@@ -852,19 +876,32 @@ function loadPanelFiles() {
     var html = '';
     d.files.forEach(function(f) {
       var dt = new Date(f.mtime * 1000).toLocaleString();
+      var btns = '';
+      if (f.has_audio) {
+        btns += '<button class="btn-f-play" data-act="view-file" data-id="' + esc(f.job_id) + '">&#9654; Play</button>';
+        btns += '<a class="btn-f-dl" href="' + esc(f.download_url) + '">&#11015; MP3</a>';
+      } else {
+        btns += '<button class="btn-f-play" data-act="view-file" data-id="' + esc(f.job_id) + '">&#128065; View</button>';
+      }
+      if (f.has_text && f.text_download_url) {
+        btns += '<a class="btn-f-dl" href="' + esc(f.text_download_url) + '">&#11015; .txt</a>';
+      }
+      btns += '<button class="btn-f-del" data-act="del-file" data-id="' + esc(f.job_id) + '">&#128465; Delete</button>';
       html += '<div class="file-item">' +
-        '<div class="file-sub">' + esc(f.filename) + '</div>' +
-        '<div class="file-meta">' + f.size_kb + ' KB &nbsp;&bull;&nbsp; ' + esc(dt) + '</div>' +
-        '<div class="file-btns">' +
-          '<a class="btn-f-dl" href="' + esc(f.download_url) + '">&#11015; Download</a>' +
-          '<button class="btn-f-del" data-act="del-file" data-id="' + esc(f.job_id) + '">&#128465; Delete</button>' +
-        '</div></div>';
+        '<div class="file-sub">' + esc(f.filename) +
+          (f.has_audio && f.has_text && f.text_filename ? ' &bull; ' + esc(f.text_filename) : '') + '</div>' +
+        '<div class="file-meta">' + f.size_kb + ' KB' +
+          (f.has_audio && f.has_text ? ' (txt: ' + (f.text_size_kb || 0) + ' KB)' : '') +
+          ' &nbsp;&bull;&nbsp; ' + esc(dt) + '</div>' +
+        '<div class="file-btns">' + btns + '</div></div>';
     });
     body.innerHTML = html;
   }).catch(function() { body.innerHTML = '<div class="panel-empty">Could not load files.</div>'; });
 }
 
 document.getElementById('panelBody').addEventListener('click', function(e) {
+  var viewBtn = e.target.closest('button[data-act="view-file"]');
+  if (viewBtn) { closePanel(); loadCompletedJob(viewBtn.dataset.id); return; }
   var btn = e.target.closest('button[data-act="del-file"]');
   if (!btn) return;
   btn.disabled = true;
@@ -927,16 +964,27 @@ function renderJob(j) {
   var isPaused = j.status === 'paused';
   var isRun = ['queued', 'translating', 'synthesizing'].indexOf(j.status) >= 0;
   var isActive = isRun || isPaused;
+  var isTextOnly = j.output_type === 'text_only';
   var cls = isPaused ? 'jb-pause' : (isRun ? 'jb-run' : (j.status === 'done' ? 'jb-done' : 'jb-err'));
   var txt = isPaused ? 'paused' : (isRun ? j.status : (j.status === 'done' ? 'completed' : 'failed'));
   var dt = new Date((j.updated_at || j.created_at || 0) * 1000).toLocaleTimeString();
   var id = esc(j.job_id);
+  var doneMeta = '';
+  if (j.status === 'done') {
+    if (isTextOnly) {
+      doneMeta = ' &bull; ' + (j.text_chars || 0).toLocaleString() + ' chars &bull; ' + (j.text_size_kb || 0) + ' KB';
+    } else {
+      doneMeta = ' &bull; ' + j.chunk_count + ' chunks &bull; ' + j.file_size_mb + ' MB' +
+        (j.has_text ? ' + .txt' : '');
+    }
+  }
   var h = '<div class="file-item">' +
-    '<div class="file-name">' + esc(j.title || j.filename) + '<span class="job-badge ' + cls + '">' + esc(txt) + '</span></div>' +
-    '<div class="file-sub">' + esc(j.filename) + '</div>' +
-    '<div class="file-meta">' + esc(j.message || '') +
-      (j.status === 'done' ? ' &bull; ' + j.chunk_count + ' chunks &bull; ' + j.file_size_mb + ' MB' : '') +
-      ' &bull; ' + esc(dt) + '</div>';
+    '<div class="file-name">' + esc(j.title || j.filename) +
+      (isTextOnly ? ' <span style="font-size:.7rem; color:#93c5fd; font-weight:500;">[TXT]</span>' : '') +
+      '<span class="job-badge ' + cls + '">' + esc(txt) + '</span></div>' +
+    '<div class="file-sub">' + esc(j.filename) +
+      (!isTextOnly && j.text_filename ? ' &bull; ' + esc(j.text_filename) : '') + '</div>' +
+    '<div class="file-meta">' + esc(j.message || '') + doneMeta + ' &bull; ' + esc(dt) + '</div>';
   if (isActive) {
     h += '<div class="job-bar-bg"><div class="job-bar-fill" style="width:' + jobPct(j) + '%"></div></div>' +
       '<div class="file-btns">' +
@@ -944,17 +992,25 @@ function renderJob(j) {
         (isPaused
           ? '<button class="btn-f-dl" data-act="resume" data-id="' + id + '">&#9654; Resume</button>'
           : '<button class="btn-f-warn" data-act="pause" data-id="' + id + '">&#9208; Pause</button>') +
+        (j.has_text && j.text_download_url ? '<a class="btn-f-dl" href="' + esc(j.text_download_url) + '">&#11015; .txt</a>' : '') +
         '<button class="btn-f-del" data-act="delete" data-active="1" data-id="' + id + '">&#128465; Delete</button>' +
       '</div>';
   } else if (j.status === 'done') {
-    h += '<div class="file-btns">' +
-        '<button class="btn-f-play" data-act="play" data-id="' + id + '">&#9654; Play</button>' +
-        '<a class="btn-f-dl" href="' + esc(j.download_url) + '">&#11015; Download</a>' +
-        '<button class="btn-f-del" data-act="delete" data-id="' + id + '">&#128465; Delete</button>' +
-      '</div>';
+    h += '<div class="file-btns">';
+    if (j.has_audio) {
+      h += '<button class="btn-f-play" data-act="play" data-id="' + id + '">&#9654; Play</button>';
+      h += '<a class="btn-f-dl" href="' + esc(j.download_url) + '">&#11015; MP3</a>';
+    } else {
+      h += '<button class="btn-f-play" data-act="play" data-id="' + id + '">&#128065; View Text</button>';
+    }
+    if (j.has_text && j.text_download_url) {
+      h += '<a class="btn-f-dl" href="' + esc(j.text_download_url) + '">&#11015; .txt</a>';
+    }
+    h += '<button class="btn-f-del" data-act="delete" data-id="' + id + '">&#128465; Delete</button></div>';
   } else {
     h += '<div class="file-btns">' +
         (j.can_retry ? '<button class="btn-f-play" data-act="retry" data-id="' + id + '">&#8635; Retry</button>' : '') +
+        (j.has_text && j.text_download_url ? '<a class="btn-f-dl" href="' + esc(j.text_download_url) + '">&#11015; .txt</a>' : '') +
         '<button class="btn-f-del" data-act="delete" data-id="' + id + '">&#128465; Delete</button>' +
       '</div>';
   }
@@ -1019,22 +1075,47 @@ function loadCompletedJob(jobId) {
    Main generate + resilient polling
 ================================================================ */
 function showResult(data) {
-  document.getElementById('resultTitle').textContent = '\ud83c\udfa7 ' + (data.title || 'Generated Audio');
-  document.getElementById('player').src = data.audio_url;
-  document.getElementById('dlLink').href = data.download_url;
+  var isTextOnly = !data.has_audio;
+  document.getElementById('resultTitle').textContent =
+    (isTextOnly ? '\ud83d\udcdd ' : '\ud83c\udfa7 ') + (data.title || (isTextOnly ? 'Hindi Text' : 'Generated Audio'));
+  var audioBox = document.getElementById('audioBox');
+  var player = document.getElementById('player');
+  if (data.has_audio) {
+    audioBox.style.display = 'block';
+    player.src = data.audio_url;
+    document.getElementById('dlLink').href = data.download_url;
+    document.getElementById('resultMeta').textContent = data.chunk_count + ' chunks \u00b7 ' + data.file_size_mb + ' MB';
+  } else {
+    audioBox.style.display = 'none';
+    player.removeAttribute('src');
+    document.getElementById('resultMeta').textContent =
+      (data.text_chars || (data.hindi_text || '').length).toLocaleString() + ' chars \u00b7 ' + (data.text_size_kb || 0) + ' KB (.txt only)';
+  }
+  var dlTxt = document.getElementById('dlTextLink');
+  if (data.has_text && data.text_download_url) {
+    dlTxt.href = data.text_download_url;
+    dlTxt.textContent = '\u2b07 Download ' + (data.text_filename || 'hindi.txt');
+    dlTxt.style.display = 'inline-block';
+  } else {
+    dlTxt.style.display = 'none';
+  }
   document.getElementById('hindiOut').value = data.hindi_text || '';
-  document.getElementById('resultMeta').textContent = data.chunk_count + ' chunks \u00b7 ' + data.file_size_mb + ' MB';
   document.getElementById('result').style.display = 'block';
   document.getElementById('result').scrollIntoView({ behavior: 'smooth', block: 'start' });
   refreshBadges();
+}
+
+function setGenerateButtonsDisabled(dis) {
+  document.getElementById('genBtn').disabled = dis;
+  document.getElementById('genTextBtn').disabled = dis;
 }
 
 function finishGenerate() {
   if (activePollTimer) { clearTimeout(activePollTimer); activePollTimer = null; }
   activeJobId = null;
   pollFailures = 0;
-  document.getElementById('genBtn').disabled = false;
-  document.getElementById('btnLabel').textContent = 'Generate Hindi Audio';
+  setGenerateButtonsDisabled(false);
+  renderSelectedFiles();
   document.getElementById('progress').style.display = 'none';
   refreshBadges();
 }
@@ -1049,7 +1130,7 @@ function watchJobQuiet(jobId) {
   activeJobId = jobId;
   pollFailures = 0;
   document.getElementById('result').style.display = 'none';
-  document.getElementById('genBtn').disabled = true;
+  setGenerateButtonsDisabled(true);
   document.getElementById('btnLabel').textContent = 'Generating\u2026';
   document.getElementById('progress').style.display = 'flex';
   pollJob(jobId);
@@ -1070,6 +1151,7 @@ function pollJob(jobId) {
     if (job.status === 'done') { finishGenerate(); showResult(job); return; }
     if (job.status === 'error') {
       finishGenerate();
+      if (job.has_text) showResult(job);
       showErr((job.message || 'Generation failed.') + (job.can_retry ? ' \u2014 open Jobs and press Retry to continue.' : ''));
       return;
     }
@@ -1097,7 +1179,10 @@ function renderSelectedFiles() {
   if (!selectedTxtFiles.length) {
     box.style.display = 'none';
     box.innerHTML = '';
-    if (!activeJobId) document.getElementById('btnLabel').textContent = 'Generate Hindi Audio';
+    if (!activeJobId) {
+      document.getElementById('btnLabel').textContent = 'Generate Hindi Audio';
+      document.getElementById('btnTextLabel').textContent = 'Generate Hindi Text Only';
+    }
     return;
   }
   var html = '';
@@ -1109,10 +1194,16 @@ function renderSelectedFiles() {
   html += '<button type="button" class="f-chip-clr" onclick="clearSelectedFiles()">&#x2715; Clear</button>';
   box.innerHTML = html;
   box.style.display = 'flex';
-  document.getElementById('btnLabel').textContent =
-    selectedTxtFiles.length === 1
-      ? 'Generate from ' + selectedTxtFiles[0].name
-      : 'Generate ' + selectedTxtFiles.length + ' Audio Files';
+  if (!activeJobId) {
+    document.getElementById('btnLabel').textContent =
+      selectedTxtFiles.length === 1
+        ? 'Audio from ' + selectedTxtFiles[0].name
+        : 'Generate ' + selectedTxtFiles.length + ' Audio Files';
+    document.getElementById('btnTextLabel').textContent =
+      selectedTxtFiles.length === 1
+        ? 'Hindi .txt from ' + selectedTxtFiles[0].name
+        : 'Generate ' + selectedTxtFiles.length + ' Hindi .txt Files';
+  }
 }
 
 function setSelectedFiles(fileList) {
@@ -1149,12 +1240,13 @@ document.getElementById('txtFilesInput').addEventListener('change', function() {
   });
 })();
 
-function startUi(label, msg) {
+function startUi(label, msg, outputType) {
   if (activePollTimer) { clearTimeout(activePollTimer); activePollTimer = null; }
   document.getElementById('errBox').style.display = 'none';
   document.getElementById('result').style.display = 'none';
-  document.getElementById('genBtn').disabled = true;
-  document.getElementById('btnLabel').textContent = label;
+  setGenerateButtonsDisabled(true);
+  if (outputType === 'text_only') document.getElementById('btnTextLabel').textContent = label;
+  else document.getElementById('btnLabel').textContent = label;
   document.getElementById('progress').style.display = 'flex';
   document.getElementById('progressMsg').textContent = msg;
 }
@@ -1182,7 +1274,8 @@ function syncTtsControls() {
   syncTtsControls();
 })();
 
-function generate() {
+function generate(outputType) {
+  outputType = outputType === 'text_only' ? 'text_only' : 'audio';
   if (document.getElementById('genBtn').disabled) return;
   var mode = document.getElementById('modeSelect').value;
   var ttsEngine = document.getElementById('edgeToggle').checked ? 'edge_first' : 'google';
@@ -1192,10 +1285,11 @@ function generate() {
 
   if (selectedTxtFiles.length > 0) {
     var hadMulti = selectedTxtFiles.length > 1;
-    startUi('Uploading\u2026', 'Queueing ' + selectedTxtFiles.length + ' .txt file(s)\u2026');
+    startUi('Uploading\u2026', 'Queueing ' + selectedTxtFiles.length + ' .txt file(s)\u2026', outputType);
     var fdFiles = new FormData();
     selectedTxtFiles.forEach(function(f) { fdFiles.append('files', f); });
     fdFiles.append('mode', mode);
+    fdFiles.append('output_type', outputType);
     fdFiles.append('tts_engine', ttsEngine);
     fdFiles.append('tts_voice', ttsVoice);
     if (!hadMulti && customName) fdFiles.append('filename', customName);
@@ -1222,8 +1316,11 @@ function generate() {
   }
 
   if (!pasted) { showErr('Please paste some text or upload .txt file(s) first.'); return; }
-  startUi('Generating\u2026', mode === 'hi_direct' ? 'Starting synthesis\u2026' : 'Starting translation\u2026');
-  api('/process', { method: 'POST', json: { text: pasted, mode: mode, filename: customName, tts_engine: ttsEngine, tts_voice: ttsVoice } }).then(function(res) {
+  var startMsg = outputType === 'text_only'
+    ? 'Translating to Hindi text\u2026'
+    : (mode === 'hi_direct' ? 'Starting synthesis\u2026' : 'Starting translation\u2026');
+  startUi(outputType === 'text_only' ? 'Translating\u2026' : 'Generating\u2026', startMsg, outputType);
+  api('/process', { method: 'POST', json: { text: pasted, mode: mode, filename: customName, tts_engine: ttsEngine, tts_voice: ttsVoice, output_type: outputType } }).then(function(res) {
     var data = res.data;
     if (!data) throw new Error('Server error (' + res.status + '). Please try again.');
     if (data.status === 'processing' && data.job_id) { watchJob(data.job_id); return; }
@@ -1242,7 +1339,7 @@ function showErr(msg) {
 
 function copyText() {
   var ta = document.getElementById('hindiOut');
-  var btn = document.querySelector('.btn-copy');
+  var btn = document.getElementById('copyTextBtn');
   var done = function() { btn.textContent = 'Copied!'; setTimeout(function() { btn.textContent = 'Copy'; }, 1500); };
   if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(ta.value).then(done, function() {});
   else { ta.select(); document.execCommand('copy'); done(); }

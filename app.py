@@ -220,8 +220,12 @@ def _load_state() -> None:
         for j in data.get("jobs", []):
             if not isinstance(j, dict) or not re.fullmatch(r"[0-9a-f]{8,32}", str(j.get("job_id", ""))):
                 continue
-            if not j.get("file"):
+            j.setdefault("output_type", "audio")
+            if j["output_type"] != "text_only" and not j.get("file"):
                 continue
+            if not j.get("text_filename"):
+                base = str(j.get("filename") or f"novel_{j['job_id']}").rsplit(".", 1)[0]
+                j["text_filename"] = f"{base}_hi.txt"
             if j.get("status") in ACTIVE_STATUSES:
                 j.update(
                     status="error",
@@ -237,6 +241,12 @@ def _load_state() -> None:
 
 
 # ── Background maintenance ───────────────────────────────────────────────────
+
+def _job_artifact_exists(job: dict) -> bool:
+    if job.get("output_type") == "text_only":
+        return os.path.isfile(_text_path(job["job_id"], "hi"))
+    return bool(job.get("file")) and os.path.isfile(_audio_path(job))
+
 
 def _drop_job(job_id: str) -> None:
     with JOBS_LOCK:
@@ -258,7 +268,7 @@ def _expire_jobs() -> None:
         ]
         missing = [
             jid for jid, j in JOBS.items()
-            if j.get("status") == "done" and not os.path.isfile(_audio_path(j))
+            if j.get("status") == "done" and not _job_artifact_exists(j)
         ]
     for jid in set(stale) | set(missing):
         _drop_job(jid)
@@ -392,10 +402,10 @@ _WIN_RESERVED = frozenset({
 })
 
 
-def _build_download_name(custom_name: str, job_id: str) -> tuple[str, str]:
+def _build_download_name(custom_name: str, job_id: str, output_type: str = "audio") -> tuple[str, str, str]:
     """
-    Build an ASCII-safe download filename (name.mp3, name_1.mp3, name_2.mp3...)
-    plus a readable display title. Falls back to novel_<job_id>.mp3 if no ASCII slug remains.
+    Build ASCII-safe download filenames (name.mp3 + name_hi.txt, or name_hi.txt for text_only)
+    plus a readable display title. Falls back to novel_<job_id> if no ASCII slug remains.
     """
     raw = re.split(r"[/\\]", (custom_name or "").strip())[-1]
     raw = re.sub(r"[\x00-\x1f\x7f]+", "", raw).strip()
@@ -410,21 +420,32 @@ def _build_download_name(custom_name: str, job_id: str) -> tuple[str, str]:
     slug = re.sub(r"[\s_]+", "_", ascii_clean)[:52].strip("._-")
 
     if not slug:
-        return f"novel_{job_id}.mp3", display_title or f"Job {job_id[:6]}"
-
-    if slug.upper() in _WIN_RESERVED:
+        slug = f"novel_{job_id}"
+        if not display_title:
+            display_title = f"Job {job_id[:6]}"
+    elif slug.upper() in _WIN_RESERVED:
         slug = f"audio_{slug}"
 
-    taken = {str(j.get("filename", "")).lower() for j in JOBS.values()}
-    candidate = f"{slug}.mp3"
-    if candidate.lower() not in taken:
-        return candidate, display_title or slug
+    taken = (
+        {str(j.get("filename", "")).lower() for j in JOBS.values()}
+        | {str(j.get("text_filename", "")).lower() for j in JOBS.values()}
+    )
+
+    def _pair(suffix: str) -> tuple[str, str]:
+        stem = f"{slug}{suffix}"
+        txt_name = f"{stem}_hi.txt"
+        main_name = txt_name if output_type == "text_only" else f"{stem}.mp3"
+        return main_name, txt_name
+
+    cand, tcand = _pair("")
+    if cand.lower() not in taken and tcand.lower() not in taken:
+        return cand, tcand, display_title or slug
 
     counter = 1
     while True:
-        numbered = f"{slug}_{counter}.mp3"
-        if numbered.lower() not in taken:
-            return numbered, f"{display_title or slug}_{counter}"
+        cand_n, tcand_n = _pair(f"_{counter}")
+        if cand_n.lower() not in taken and tcand_n.lower() not in taken:
+            return cand_n, tcand_n, f"{display_title or slug}_{counter}"
         counter += 1
 
 
@@ -891,10 +912,11 @@ def _run_job(job_id: str) -> None:
             if not job:
                 raise JobCancelledError()
             mode = job["mode"]
+            output_type = job.get("output_type", "audio")
             tts_engine = job.get("tts_engine", "edge_first")
             tts_voice = job.get("tts_voice", DEFAULT_EDGE_VOICE)
-            tmp_path = _audio_path(job, tmp=True)
-            final_path = _audio_path(job)
+            tmp_path = _audio_path(job, tmp=True) if output_type != "text_only" else ""
+            final_path = _audio_path(job) if output_type != "text_only" else ""
 
         hindi_text = _read_text(job_id, "hi")
         if hindi_text is None:
@@ -909,6 +931,31 @@ def _run_job(job_id: str) -> None:
                 needs_translation = not is_mostly_hindi(input_text)
             hindi_text = translate_text(input_text, job_id) if needs_translation else input_text
             _write_text(job_id, "hi", hindi_text)
+
+        text_path = _text_path(job_id, "hi")
+        text_size_kb = round(os.path.getsize(text_path) / 1024, 1) if os.path.isfile(text_path) else 0.0
+        text_chars = len(hindi_text)
+
+        if output_type == "text_only":
+            if not text_chars:
+                raise ValueError("Nothing to save: translated text is empty.")
+            with JOBS_LOCK:
+                job = JOBS.get(job_id)
+                ctrl = JOB_CONTROLS.get(job_id)
+                if not job or not ctrl or ctrl["cancel"].is_set():
+                    raise JobCancelledError()
+                job.update(
+                    status="done",
+                    message="Hindi text ready",
+                    chunk_count=0,
+                    file_size_mb=0.0,
+                    text_chars=text_chars,
+                    text_size_kb=text_size_kb,
+                    updated_at=time.time(),
+                )
+            _remove_quiet(_text_path(job_id, "in"))
+            _save_state()
+            return
 
         use_edge = (tts_engine == "edge_first") and HAS_EDGE_TTS
         max_chunk = MAX_EDGE_TTS_CHARS if use_edge else MAX_TTS_CHARS
@@ -945,6 +992,8 @@ def _run_job(job_id: str) -> None:
                 message="Complete",
                 chunk_count=len(chunks),
                 file_size_mb=round(os.path.getsize(final_path) / (1024 * 1024), 2),
+                text_chars=text_chars,
+                text_size_kb=text_size_kb,
                 updated_at=time.time(),
             )
         _remove_quiet(_text_path(job_id, "in"))
@@ -974,6 +1023,7 @@ def _enqueue_job(
     custom_name: str,
     tts_engine: str = "edge_first",
     tts_voice: str = DEFAULT_EDGE_VOICE,
+    output_type: str = "audio",
 ) -> dict:
     job_id = uuid.uuid4().hex[:16]
     _write_text(job_id, "in", input_text)
@@ -982,14 +1032,16 @@ def _enqueue_job(
         if _active_count() >= MAX_ACTIVE_JOBS:
             _remove_job_files(job_id)
             raise QueueFullError(f"Too many active jobs ({MAX_ACTIVE_JOBS}). Wait for some to finish or clear them.")
-        filename, title = _build_download_name(custom_name, job_id)
+        filename, text_filename, title = _build_download_name(custom_name, job_id, output_type=output_type)
         _new_controls(job_id)
         JOBS[job_id] = {
             "job_id": job_id,
             "title": title,
             "filename": filename,
-            "file": f"{job_id}.mp3",
+            "text_filename": text_filename,
+            "file": "" if output_type == "text_only" else f"{job_id}.mp3",
             "mode": mode,
+            "output_type": output_type,
             "tts_engine": tts_engine,
             "tts_voice": tts_voice,
             "status": "queued",
@@ -1004,16 +1056,25 @@ def _enqueue_job(
         }
     _save_state()
     JOB_EXECUTOR.submit(_run_job, job_id)
-    return {"job_id": job_id, "title": title, "filename": filename}
+    return {"job_id": job_id, "title": title, "filename": filename, "text_filename": text_filename, "output_type": output_type}
 
 
 def _public(job: dict) -> dict:
     out = {k: v for k, v in job.items() if k not in ("file", "tmp_bytes", "paused_from")}
+    out["output_type"] = job.get("output_type", "audio")
+    has_text = os.path.isfile(_text_path(job["job_id"], "hi"))
+    out["has_text"] = has_text
+    if has_text:
+        out["text_url"] = f"/text/{job['job_id']}"
+        out["text_download_url"] = f"/download-text/{job['job_id']}"
     if job.get("status") == "done":
-        out["audio_url"] = f"/audio/{job['job_id']}"
-        out["download_url"] = f"/download/{job['job_id']}"
+        has_audio = out["output_type"] != "text_only" and bool(job.get("file")) and os.path.isfile(_audio_path(job))
+        out["has_audio"] = has_audio
+        if has_audio:
+            out["audio_url"] = f"/audio/{job['job_id']}"
+            out["download_url"] = f"/download/{job['job_id']}"
     if job.get("status") == "error":
-        out["can_retry"] = os.path.isfile(_text_path(job["job_id"], "hi")) or os.path.isfile(_text_path(job["job_id"], "in"))
+        out["can_retry"] = has_text or os.path.isfile(_text_path(job["job_id"], "in"))
     return out
 
 
@@ -1218,11 +1279,17 @@ def _read_tts_options(data) -> tuple[str, str]:
     return engine, voice
 
 
+def _read_output_type(data) -> str:
+    raw = str(data.get("output_type") or "").strip().lower()
+    return "text_only" if raw in ("text_only", "text", "txt") else "audio"
+
+
 @app.route("/process", methods=["POST"])
 def process():
     data = (request.get_json(force=True, silent=True) or {}) if request.is_json else request.form.to_dict()
     input_text = (data.get("text") or "").replace("\r\n", "\n").strip()
     mode = _read_mode(data.get("mode"))
+    output_type = _read_output_type(data)
     tts_engine, tts_voice = _read_tts_options(data)
     custom_name = (data.get("filename") or "").strip()
 
@@ -1234,7 +1301,10 @@ def process():
             "message": f"Text too long ({len(input_text):,} chars). Maximum is {MAX_INPUT_CHARS:,} chars per run.",
         }), 400
     try:
-        info = _enqueue_job(input_text, mode, custom_name, tts_engine=tts_engine, tts_voice=tts_voice)
+        info = _enqueue_job(
+            input_text, mode, custom_name,
+            tts_engine=tts_engine, tts_voice=tts_voice, output_type=output_type,
+        )
     except QueueFullError as e:
         return jsonify({"status": "error", "message": str(e)}), 429
     return jsonify({"status": "processing", **info}), 202
@@ -1254,6 +1324,7 @@ def process_files():
         }), 400
 
     mode = _read_mode(request.form.get("mode"))
+    output_type = _read_output_type(request.form)
     tts_engine, tts_voice = _read_tts_options(request.form)
     override_name = (request.form.get("filename") or "").strip()
 
@@ -1277,7 +1348,10 @@ def process_files():
 
         name = override_name if (len(files) == 1 and override_name) else base_name
         try:
-            queued.append(_enqueue_job(text, mode, name, tts_engine=tts_engine, tts_voice=tts_voice))
+            queued.append(_enqueue_job(
+                text, mode, name,
+                tts_engine=tts_engine, tts_voice=tts_voice, output_type=output_type,
+            ))
         except QueueFullError as e:
             errors.append(f"{base_name}: {e}")
             break
@@ -1295,23 +1369,23 @@ def job_status(job_id):
         job = dict(JOBS[job_id]) if job_id in JOBS else None
     if not job:
         return jsonify({"status": "error", "message": "Job not found, deleted or expired."}), 404
-    if job["status"] == "done" and not os.path.isfile(_audio_path(job)):
+    if job["status"] == "done" and not _job_artifact_exists(job):
         _drop_job(job_id)
-        return jsonify({"status": "error", "message": "The audio file is no longer available."}), 404
+        return jsonify({"status": "error", "message": "The generated file is no longer available."}), 404
     payload = _public(job)
-    if job["status"] == "done":
+    if job["status"] in ("done", "error") and os.path.isfile(_text_path(job_id, "hi")):
         payload["hindi_text"] = _read_text(job_id, "hi") or ""
     return jsonify(payload), 200
 
 
 @app.route("/jobs")
 def list_jobs():
-    """All jobs (newest first). `stored` = finished jobs whose MP3 exists."""
+    """All jobs (newest first). `stored` = finished jobs whose artifact exists."""
     with JOBS_LOCK:
         all_jobs = [dict(j) for j in JOBS.values()]
     items, gone = [], []
     for j in all_jobs:
-        if j["status"] == "done" and not os.path.isfile(_audio_path(j)):
+        if j["status"] == "done" and not _job_artifact_exists(j):
             gone.append(j["job_id"])
             continue
         items.append(_public(j))
@@ -1325,24 +1399,39 @@ def list_jobs():
 
 @app.route("/files")
 def list_files():
-    """Finished audio - derived directly from jobs so Stored & Jobs always match."""
+    """Finished audio and Hindi text outputs - derived directly from jobs so Stored & Jobs match."""
     entries = []
     with JOBS_LOCK:
         done_jobs = [dict(j) for j in JOBS.values() if j.get("status") == "done"]
     for j in done_jobs:
+        jid = j["job_id"]
+        is_text_only = j.get("output_type") == "text_only"
+        main_path = _text_path(jid, "hi") if is_text_only else _audio_path(j)
         try:
-            st = os.stat(_audio_path(j))
+            st = os.stat(main_path)
         except OSError:
             continue
-        entries.append({
-            "job_id": j["job_id"],
+        has_text = os.path.isfile(_text_path(jid, "hi"))
+        text_kb = round(os.path.getsize(_text_path(jid, "hi")) / 1024, 1) if has_text else 0.0
+        entry = {
+            "job_id": jid,
+            "output_type": "text_only" if is_text_only else "audio",
             "filename": j["filename"],
+            "text_filename": j.get("text_filename") or f"{jid}_hi.txt",
             "title": j.get("title"),
-            "size_kb": round(st.st_size / 1024),
+            "size_kb": round(st.st_size / 1024, 1 if is_text_only else 0),
+            "text_size_kb": text_kb,
             "mtime": int(st.st_mtime),
-            "audio_url": f"/audio/{j['job_id']}",
-            "download_url": f"/download/{j['job_id']}",
-        })
+            "has_audio": not is_text_only,
+            "has_text": has_text,
+        }
+        if not is_text_only:
+            entry["audio_url"] = f"/audio/{jid}"
+            entry["download_url"] = f"/download/{jid}"
+        if has_text:
+            entry["text_url"] = f"/text/{jid}"
+            entry["text_download_url"] = f"/download-text/{jid}"
+        entries.append(entry)
     entries.sort(key=lambda x: x["mtime"], reverse=True)
     return jsonify({"status": "ok", "files": entries, "count": len(entries)})
 
@@ -1416,7 +1505,7 @@ def delete_job(job_id):
 def _send_audio(job_id: str, attachment: bool):
     with JOBS_LOCK:
         job = dict(JOBS[job_id]) if job_id in JOBS else None
-    if not job or job["status"] != "done":
+    if not job or job["status"] != "done" or not job.get("file"):
         return jsonify({"status": "error", "message": "File not found."}), 404
     if not os.path.isfile(_audio_path(job)):
         _drop_job(job_id)
@@ -1437,10 +1526,34 @@ def download_audio(job_id):
     return _send_audio(job_id, attachment=True)
 
 
+def _send_text(job_id: str, attachment: bool):
+    with JOBS_LOCK:
+        job = dict(JOBS[job_id]) if job_id in JOBS else None
+    if not job:
+        return jsonify({"status": "error", "message": "Text file not found."}), 404
+    if not os.path.isfile(_text_path(job_id, "hi")):
+        return jsonify({"status": "error", "message": "Hindi text is not available yet."}), 404
+    dl_name = job.get("text_filename") or f"hindi_{job_id}.txt"
+    return send_from_directory(
+        TEXT_DIR, f"{job_id}.hi.txt", mimetype="text/plain; charset=utf-8",
+        as_attachment=attachment, download_name=dl_name, max_age=0,
+    )
+
+
+@app.route("/text/<job_id>")
+def view_text(job_id):
+    return _send_text(job_id, attachment=False)
+
+
+@app.route("/download-text/<job_id>")
+def download_text(job_id):
+    return _send_text(job_id, attachment=True)
+
+
 @app.route("/delete-all", methods=["POST"])
 def delete_all():
     """
-    Delete all jobs and stored audio files. If any job is still running or paused and
+    Delete all jobs and stored audio/text files. If any job is still running or paused and
     `force` is not true, returns 409 so the UI can ask whether to stop them.
     """
     data = request.get_json(force=True, silent=True) or {}
@@ -1454,6 +1567,7 @@ def delete_all():
                 "active_count": len(active),
                 "message": f"{len(active)} job(s) are still running or paused.",
             }), 409
+        snapshot = {jid: dict(JOBS[jid]) for jid in all_ids}
         for jid in all_ids:
             JOBS.pop(jid, None)
             ctrl = JOB_CONTROLS.pop(jid, None)
@@ -1462,7 +1576,10 @@ def delete_all():
                 ctrl["pause"].set()
     deleted_files = 0
     for jid in all_ids:
-        if os.path.isfile(os.path.join(AUDIO_DIR, f"{jid}.mp3")):
+        j = snapshot[jid]
+        if (j.get("file") and os.path.isfile(os.path.join(AUDIO_DIR, f"{jid}.mp3"))) or (
+            j.get("output_type") == "text_only" and os.path.isfile(_text_path(jid, "hi"))
+        ):
             deleted_files += 1
         _remove_job_files(jid)
     _save_state()
